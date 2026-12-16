@@ -189,3 +189,31 @@ func TestSweepRemovesOrphans(t *testing.T) {
 	_, err = os.Stat(blobPath(t, h, job.ID, blobs.Canonical))
 	assert.NoError(t, err, "live jobs are untouched")
 }
+
+func TestReaperDeletesOIDCLogins(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	now := h.clk.Now()
+	require.NoError(t, h.st.CreateOIDCLogin(h.ctx, store.OIDCLogin{ID: "old", State: "s1", Nonce: "n1",
+		Verifier: "v1", ExpiresAt: now.Add(time.Minute)}))
+	require.NoError(t, h.st.CreateOIDCLogin(h.ctx, store.OIDCLogin{ID: "fresh", State: "s2", Nonce: "n2",
+		Verifier: "v2", ExpiresAt: now.Add(time.Hour)}))
+	mark := h.auditMark()
+	h.clk.Advance(2 * time.Minute)
+	h.srv.reapOnce(h.ctx)
+
+	_, err := h.st.TakeOIDCLogin(h.ctx, "old")
+	assert.ErrorIs(t, err, store.ErrNotFound, "expired login state deleted")
+	_, err = h.st.TakeOIDCLogin(h.ctx, "fresh")
+	assert.NoError(t, err, "live login state kept")
+	runs := h.logs.events(t, obs.EventReaperRun)
+	require.NotEmpty(t, runs)
+	assert.EqualValues(t, 1, runs[len(runs)-1]["oidc_logins_deleted"])
+	es, err := h.st.QueryAudit(h.ctx, store.AuditFilter{Limit: 100})
+	require.NoError(t, err)
+	for _, e := range es {
+		if e.ID > mark {
+			assert.NotContains(t, e.Action, "oidc", "no audit for login state cleanup")
+		}
+	}
+}

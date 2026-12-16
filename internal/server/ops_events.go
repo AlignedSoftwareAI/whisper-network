@@ -31,6 +31,11 @@ func (o *Ops) ChangePassword(ctx context.Context, u *store.User, verifiedHash, p
 	if err != nil {
 		return err
 	}
+	if verifiedHash == "" {
+		// Nothing was verified (a single sign-on user has no password):
+		// never let an empty hash confirm a change.
+		return store.ErrCredentialsChanged
+	}
 	_, err = o.commit(ctx, userActor(u), func(tx *store.Tx, rec recorder) error {
 		if err := tx.ConfirmCredentials(ctx, u.ID, verifiedHash); err != nil {
 			return err
@@ -56,13 +61,14 @@ func (o *Ops) ChangePassword(ctx context.Context, u *store.User, verifiedHash, p
 // CreateSession stores a new login session for u, audited as auth.login.
 // replaces, if not empty, is the id of a session the request already
 // carried; it is deleted in the same transaction (rotation on login).
-// remoteIP is recorded in the audit detail.
+// remoteIP and method (how the user signed in: "password" or "oidc") are
+// recorded in the audit detail.
 //
 // u.PasswordHash must be the hash the password was verified against: the
 // transaction confirms the user still has it and is not disabled, failing
 // with store.ErrCredentialsChanged otherwise, so a password reset or a
 // disable that lands between verification and this call wins.
-func (o *Ops) CreateSession(ctx context.Context, u *store.User, sess store.Session, replaces, remoteIP string) error {
+func (o *Ops) CreateSession(ctx context.Context, u *store.User, sess store.Session, replaces, remoteIP, method string) error {
 	_, err := o.commit(ctx, userActor(u), func(tx *store.Tx, rec recorder) error {
 		if err := tx.ConfirmCredentials(ctx, u.ID, u.PasswordHash); err != nil {
 			return err
@@ -75,7 +81,7 @@ func (o *Ops) CreateSession(ctx context.Context, u *store.User, sess store.Sessi
 		if err := tx.CreateSession(ctx, sess); err != nil {
 			return err
 		}
-		return rec("auth.login", "user:"+u.Username, map[string]any{"ip": remoteIP})
+		return rec("auth.login", "user:"+u.Username, map[string]any{"ip": remoteIP, "method": method})
 	})
 	return err
 }

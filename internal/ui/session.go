@@ -76,7 +76,7 @@ func (u *UI) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		// StartSession re-checks the verified password inside its
 		// transaction: a reset or disable that landed since Login wins.
-		_, err = u.srv.StartSession(w, r, user)
+		_, err = u.srv.StartSession(w, r, user, "password")
 	}
 	if errors.Is(err, server.ErrBadCredentials) {
 		u.logDenied(r, nil, "bad credentials")
@@ -173,7 +173,7 @@ func (u *UI) handlePassword(w http.ResponseWriter, r *http.Request, rc *reqCtx) 
 	case err != nil:
 		return err
 	}
-	if _, err := u.srv.StartSession(w, r, rc.User); err != nil {
+	if _, err := u.srv.StartSession(w, r, rc.User, "password"); err != nil {
 		return err
 	}
 	http.Redirect(w, r, view.Next, http.StatusSeeOther)

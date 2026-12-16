@@ -55,6 +55,15 @@ type Ops struct {
 	// (--max-upload-bytes). A queue's own cap may not exceed it: uploads are
 	// clamped to it regardless, so a higher queue cap would only mislead.
 	MaxUploadBytes int64
+	// UsersChanged, if set, is called after a change that creates, disables
+	// or enables a user (the server refreshes whisper_users).
+	UsersChanged func(ctx context.Context)
+}
+
+func (o *Ops) usersChanged(ctx context.Context) {
+	if o.UsersChanged != nil {
+		o.UsersChanged(ctx)
+	}
 }
 
 // checkQueueCap rejects a queue upload cap above the server's.
@@ -704,6 +713,7 @@ func (o *Ops) CreateUser(ctx context.Context, a Actor, req api.CreateUserRequest
 	if err != nil {
 		return nil, err
 	}
+	o.usersChanged(ctx)
 	out, err := o.UserAPI(ctx, u)
 	if err != nil {
 		return nil, err
@@ -716,10 +726,20 @@ func (o *Ops) CreateUser(ctx context.Context, a Actor, req api.CreateUserRequest
 
 // ResetPassword sets a user's password and ends the user's sessions. An
 // empty password generates one, which is returned and must be changed at
-// the user's next login.
+// the user's next login. A user linked to a single sign-on identity is
+// refused (store.ErrConflict, "user signs in with SSO") so no account has
+// two ways in.
 func (o *Ops) ResetPassword(ctx context.Context, a Actor, username, password string) (string, error) {
 	u, err := o.Store.UserByUsername(ctx, username)
 	if err != nil {
+		return "", err
+	}
+	// Identities are linked only when the user is created, so this check
+	// cannot race with a link.
+	switch _, err := o.Store.IdentityByUser(ctx, u.ID); {
+	case err == nil:
+		return "", fmt.Errorf("%w: user signs in with SSO", store.ErrConflict)
+	case !errors.Is(err, store.ErrNotFound):
 		return "", err
 	}
 	generated := password == ""
@@ -755,12 +775,38 @@ func (o *Ops) DisableUser(ctx context.Context, a Actor, username string) error {
 	if err != nil {
 		return err
 	}
-	return o.change(ctx, a, func(tx *store.Tx, rec recorder) error {
+	err = o.change(ctx, a, func(tx *store.Tx, rec recorder) error {
 		if err := tx.DisableUser(ctx, u.ID); err != nil {
 			return err
 		}
 		return rec("user.disable", "user:"+u.Username, nil)
 	})
+	if err != nil {
+		return err
+	}
+	o.usersChanged(ctx)
+	return nil
+}
+
+// EnableUser re-enables a disabled UI user (password or single sign-on),
+// audited as user.enable. Enabling an enabled user is not an error. Only
+// an administrator does this: an IdP sign-in never revives a disabled user.
+func (o *Ops) EnableUser(ctx context.Context, a Actor, username string) error {
+	u, err := o.Store.UserByUsername(ctx, username)
+	if err != nil {
+		return err
+	}
+	err = o.change(ctx, a, func(tx *store.Tx, rec recorder) error {
+		if err := tx.EnableUser(ctx, u.ID); err != nil {
+			return err
+		}
+		return rec("user.enable", "user:"+u.Username, nil)
+	})
+	if err != nil {
+		return err
+	}
+	o.usersChanged(ctx)
+	return nil
 }
 
 // UserAPI builds the wire form of a user.

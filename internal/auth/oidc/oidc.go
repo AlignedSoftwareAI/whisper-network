@@ -286,6 +286,10 @@ func scopes(in []string) []string {
 // Ready reports whether discovery has succeeded.
 func (p *Provider) Ready() bool { return p.state.Load() != nil }
 
+// Wait blocks until the background discovery goroutine has exited: after
+// discovery succeeds, or once the context given to New is cancelled.
+func (p *Provider) Wait() { <-p.done }
+
 // AuthURL returns the IdP authorization URL for one sign-in attempt, with
 // the S256 PKCE challenge of verifier and the nonce. It returns
 // ErrMissingParam if any argument is empty, and ErrUnavailable before

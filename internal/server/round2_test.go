@@ -333,7 +333,7 @@ func (h *harness) sessionCookie(username, password string) (*http.Cookie, *store
 	u, err := h.srv.Login(h.ctx, username, password)
 	require.NoError(h.t, err)
 	rec := httptest.NewRecorder()
-	sess, err := h.srv.StartSession(rec, httptest.NewRequest("POST", "/ui/login", nil), u)
+	sess, err := h.srv.StartSession(rec, httptest.NewRequest("POST", "/ui/login", nil), u, "password")
 	require.NoError(h.t, err)
 	return rec.Result().Cookies()[0], sess
 }
@@ -403,7 +403,7 @@ func TestLoginRacesPasswordReset(t *testing.T) {
 			require.Equal(t, u.PasswordHash, now.PasswordHash, "fixture: only disabled_at changed")
 		}
 		rec := httptest.NewRecorder()
-		_, err = h.srv.StartSession(rec, httptest.NewRequest("POST", "/ui/login", nil), u)
+		_, err = h.srv.StartSession(rec, httptest.NewRequest("POST", "/ui/login", nil), u, "password")
 		require.ErrorIs(t, err, ErrBadCredentials, tc.name)
 		assert.Empty(t, rec.Result().Cookies(), tc.name)
 		var n int

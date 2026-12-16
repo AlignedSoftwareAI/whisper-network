@@ -26,6 +26,7 @@ import (
 
 	"github.com/deweysasser/whisper-network/internal/api"
 	"github.com/deweysasser/whisper-network/internal/auth"
+	"github.com/deweysasser/whisper-network/internal/auth/oidc"
 	"github.com/deweysasser/whisper-network/internal/blobs"
 	"github.com/deweysasser/whisper-network/internal/media"
 	"github.com/deweysasser/whisper-network/internal/models"
@@ -166,7 +167,32 @@ type Config struct {
 	// Defaults 6h and 4.
 	MaxLeaseAge    time.Duration
 	LeaseAgeFactor float64
+
+	// OIDCIssuer, when set, enables single sign-on for the UI with this
+	// OpenID Connect issuer; PublicURL and OIDCClientID are then required.
+	// The redirect URL is PublicURL + "/ui/oidc/callback".
+	OIDCIssuer string
+	// OIDCClientID and OIDCClientSecret are the client's credentials at the
+	// IdP. The secret is optional (public clients use PKCE alone) and is
+	// never logged.
+	OIDCClientID     string
+	OIDCClientSecret string
+	// OIDCName is the sign-in button's label. Default "SSO".
+	OIDCName string
+	// OIDCScopes are the scopes requested; nil means openid, email,
+	// profile ("openid" is always included).
+	OIDCScopes []string
+	// OIDCRequire are claims every sign-in must carry (all of them).
+	// OIDCAllowAnyUser must be set to start without any.
+	OIDCRequire      []auth.ClaimRequirement
+	OIDCAllowAnyUser bool
+	// DisablePasswordLogin refuses password sign-in in the UI (requires
+	// OIDCIssuer). API tokens and the offline admin command are unaffected.
+	DisablePasswordLogin bool
 }
+
+// oidcCallbackPath is the OIDC redirect path, under PublicURL.
+const oidcCallbackPath = "/ui/oidc/callback"
 
 // DefaultConfig returns the documented defaults (DESIGN.md §11.1).
 func DefaultConfig() Config {
@@ -285,6 +311,9 @@ func (c *Config) applyDefaults() {
 	if c.PasswordParams == (auth.PasswordParams{}) {
 		c.PasswordParams = d.PasswordParams
 	}
+	if c.OIDCName == "" {
+		c.OIDCName = "SSO"
+	}
 }
 
 // Validate reports configuration errors that defaults cannot repair.
@@ -300,6 +329,21 @@ func (c *Config) Validate() error {
 	}
 	if len(c.Models) == 0 {
 		return errors.New("the model allowlist is empty")
+	}
+	if c.DisablePasswordLogin && c.OIDCIssuer == "" {
+		return errors.New("--disable-password-login requires --oidc-issuer (there would be no way to sign in to the UI)")
+	}
+	if c.OIDCIssuer != "" {
+		if c.PublicURL == "" {
+			return errors.New("--oidc-issuer requires --public-url (the OIDC redirect URL is built from it)")
+		}
+		if c.OIDCClientID == "" {
+			return errors.New("--oidc-issuer requires --oidc-client-id")
+		}
+		if len(c.OIDCRequire) == 0 && !c.OIDCAllowAnyUser {
+			return errors.New("--oidc-issuer requires --oidc-require (claims every sign-in must carry) " +
+				"or --oidc-allow-any-user (anyone the identity provider authenticates gets an account)")
+		}
 	}
 	return nil
 }
@@ -386,6 +430,7 @@ type Server struct {
 	vad        *models.Model
 	ui         http.Handler
 	handler    http.Handler
+	oidc       *oidc.Provider // nil unless Config.OIDCIssuer is set
 
 	// Admission control (limits.go).
 	passwords  *gate        // argon2id hashing, bounded by memory
@@ -495,17 +540,71 @@ func New(cfg Config, deps Deps) (*Server, error) {
 		PacingChanged:  s.FetchPacingChanged,
 		PasswordSlot:   s.PasswordSlot,
 		MaxUploadBytes: cfg.MaxUploadBytes,
+		UsersChanged:   s.refreshUsers,
 	}
+	s.refreshUsers(s.bg)
+	s.startOIDC()
 	if deps.UI != nil {
 		s.ui = deps.UI(s)
 	}
 	llms, err := renderLLMs(s.cfg)
 	if err != nil {
+		s.Close()
 		return nil, err
 	}
 	s.llms = llms
 	s.handler = s.accessLog(s.recoverer(s.secureHeaders(s.deadlines(s.routes()))))
 	return s, nil
+}
+
+// startOIDC logs the sign-in configuration and its warnings and, when
+// OIDCIssuer is set, starts the provider's background discovery for the
+// server's lifetime (Close stops and waits for it). Never logged: the
+// client secret and claim values.
+func (s *Server) startOIDC() {
+	cfg := &s.cfg
+	if cfg.OIDCIssuer == "" {
+		return
+	}
+	names := make([]string, len(cfg.OIDCRequire))
+	for i, r := range cfg.OIDCRequire {
+		names[i] = r.Name
+	}
+	s.log.Info().Str("oidc_issuer", cfg.OIDCIssuer).Str("oidc_client_id", cfg.OIDCClientID).
+		Strs("oidc_require", names).Bool("oidc_allow_any_user", cfg.OIDCAllowAnyUser).
+		Bool("password_login", !cfg.DisablePasswordLogin).Msg("OIDC single sign-on enabled")
+	if cfg.OIDCAllowAnyUser {
+		s.log.Warn().Str("setting", "--oidc-allow-any-user").
+			Msg("--oidc-allow-any-user: anyone the identity provider authenticates gets an account")
+	}
+	if cfg.DisablePasswordLogin {
+		ok, err := s.st.HasSSOAdmin(s.bg)
+		switch {
+		case err != nil:
+			s.log.Error().Err(err).Msg("checking for an SSO-linked admin")
+		case !ok:
+			s.log.Warn().Str("setting", "--disable-password-login").
+				Msg("--disable-password-login is set and no SSO-linked user holds admin; " +
+					"grant one with the admin command after their first sign-in")
+		}
+	}
+	s.oidc = oidc.New(s.bg, oidc.Config{
+		Issuer: cfg.OIDCIssuer, ClientID: cfg.OIDCClientID, ClientSecret: cfg.OIDCClientSecret,
+		RedirectURL: cfg.PublicURL + oidcCallbackPath, Scopes: cfg.OIDCScopes, HTTPClient: s.httpClient,
+	}, s.log, s.metrics)
+}
+
+// refreshUsers sets whisper_users from the store. It runs at New and after
+// changes that create, disable or enable users (Ops.UsersChanged).
+func (s *Server) refreshUsers(ctx context.Context) {
+	counts, err := s.st.CountUsers(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.log.Error().Err(err).Msg("counting users for whisper_users")
+		}
+		return
+	}
+	s.metrics.SetUsers(counts)
 }
 
 // Handler returns the root HTTP handler (API, health and UI).
@@ -527,6 +626,9 @@ func (s *Server) Close() {
 	s.bgCancel()
 	s.loops.Wait()
 	s.models.wait()
+	if s.oidc != nil {
+		s.oidc.Wait()
+	}
 }
 
 // leaseTTL is how long a lease lives without a heartbeat (DESIGN.md §8.3).

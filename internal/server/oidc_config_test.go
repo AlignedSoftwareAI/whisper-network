@@ -1,0 +1,278 @@
+package server
+
+import (
+	"errors"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/VictoriaMetrics/metrics"
+	"github.com/rs/zerolog"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/deweysasser/whisper-network/internal/api"
+	"github.com/deweysasser/whisper-network/internal/auth"
+	"github.com/deweysasser/whisper-network/internal/auth/oidc/oidctest"
+	"github.com/deweysasser/whisper-network/internal/obs"
+	"github.com/deweysasser/whisper-network/internal/store"
+)
+
+func TestConfigValidateOIDC(t *testing.T) {
+	t.Parallel()
+	base := func() Config {
+		c := DefaultConfig()
+		c.DataDir = t.TempDir()
+		return c
+	}
+	req := []auth.ClaimRequirement{{Name: "groups", Value: "wn"}}
+	for _, tc := range []struct {
+		name    string
+		mod     func(*Config)
+		wantErr []string // substrings; nil means valid
+	}{
+		{"no oidc", func(*Config) {}, nil},
+		{"issuer without public url", func(c *Config) {
+			c.OIDCIssuer, c.OIDCClientID, c.OIDCRequire = "https://idp.example", "wn", req
+		}, []string{"public"}},
+		{"issuer without client id", func(c *Config) {
+			c.PublicURL, c.OIDCIssuer, c.OIDCRequire = "https://wn.example", "https://idp.example", req
+		}, []string{"client"}},
+		{"issuer with neither require nor allow-any", func(c *Config) {
+			c.PublicURL, c.OIDCIssuer, c.OIDCClientID = "https://wn.example", "https://idp.example", "wn"
+		}, []string{"--oidc-require", "--oidc-allow-any-user"}},
+		{"disable password login without issuer", func(c *Config) {
+			c.DisablePasswordLogin = true
+		}, []string{"--disable-password-login"}},
+		{"issuer with require", func(c *Config) {
+			c.PublicURL, c.OIDCIssuer, c.OIDCClientID, c.OIDCRequire = "https://wn.example", "https://idp.example", "wn", req
+		}, nil},
+		{"issuer with allow-any, password login off", func(c *Config) {
+			c.PublicURL, c.OIDCIssuer, c.OIDCClientID = "https://wn.example", "https://idp.example", "wn"
+			c.OIDCAllowAnyUser, c.DisablePasswordLogin = true, true
+		}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := base()
+			tc.mod(&c)
+			c.applyDefaults()
+			err := c.Validate()
+			if tc.wantErr == nil {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			for _, s := range tc.wantErr {
+				assert.Contains(t, err.Error(), s)
+			}
+		})
+	}
+}
+
+// ssoUser creates a passwordless, identity-linked user directly in the store.
+func ssoUser(t *testing.T, h *harness, name string) *store.User {
+	t.Helper()
+	var u *store.User
+	require.NoError(t, h.st.InTx(h.ctx, func(tx *store.Tx) error {
+		var err error
+		u, err = tx.CreateSSOUser(h.ctx, name, store.Identity{Issuer: "https://idp.example", Subject: "sub-" + name})
+		return err
+	}))
+	return u
+}
+
+func TestLoginRefusesEmptyHash(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	ssoUser(t, h, "sam")
+	for _, pw := range []string{"", "anything"} {
+		u, err := h.srv.Login(h.ctx, "sam", pw)
+		assert.ErrorIs(t, err, ErrBadCredentials, "password %q", pw)
+		assert.Nil(t, u)
+	}
+}
+
+func TestResetPasswordRefusesSSOUser(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	ssoUser(t, h, "sam")
+	mark := h.auditMark()
+	_, err := h.srv.Ops().ResetPassword(h.ctx, CLIActor(), "sam", "a-new-password-123")
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, store.ErrConflict), "%v", err)
+	assert.Contains(t, err.Error(), "user signs in with SSO")
+	status, _ := ErrorStatus(err)
+	assert.Equal(t, 409, status)
+	assert.Equal(t, mark, h.auditMark(), "no audit entry")
+	u, err := h.st.UserByUsername(h.ctx, "sam")
+	require.NoError(t, err)
+	assert.Empty(t, u.PasswordHash, "still passwordless")
+}
+
+// newServerOn builds a second server on h's store and blobs with cfg
+// adjusted by mod, logging to its own buffer.
+func newServerOn(t *testing.T, h *harness, mod func(*Config)) (*Server, *syncBuffer, *obs.Metrics) {
+	t.Helper()
+	cfg := h.srv.cfg
+	mod(&cfg)
+	logs := &syncBuffer{}
+	m := obs.NewMetrics(metrics.NewSet())
+	srv, err := New(cfg, Deps{Store: h.st, Blobs: h.blobs, Metrics: m, Now: h.clk.Now,
+		Logger:    obs.NewLogger(zerolog.New(logs), obs.ModeServer),
+		FreeBytes: func(string) (int64, error) { return h.free.Load(), nil }, LookupModel: lookupTestModel,
+		AfterFunc: h.clk.AfterFunc})
+	require.NoError(t, err)
+	t.Cleanup(srv.Close)
+	return srv, logs, m
+}
+
+// warnings returns the messages of the warn-level lines in logs.
+func warnings(t *testing.T, logs *syncBuffer) []string {
+	t.Helper()
+	var out []string
+	for _, line := range strings.Split(string(logs.Bytes()), "\n") {
+		if strings.Contains(line, `"level":"warn"`) {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+func anyContains(lines []string, s string) bool {
+	for _, l := range lines {
+		if strings.Contains(l, s) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestStartupWarnings(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	idp := oidctest.New(t)
+	oidcOn := func(c *Config) {
+		c.PublicURL, c.OIDCIssuer, c.OIDCClientID, c.OIDCClientSecret = "https://wn.example", idp.URL(), "wn", "s3cret-value"
+		c.OIDCRequire = []auth.ClaimRequirement{{Name: "groups", Value: "secret-group-value"}}
+	}
+
+	srv, logs, _ := newServerOn(t, h, func(c *Config) { oidcOn(c); c.OIDCRequire = nil; c.OIDCAllowAnyUser = true })
+	require.NotNil(t, srv.OIDC())
+	assert.True(t, anyContains(warnings(t, logs), "--oidc-allow-any-user"), string(logs.Bytes()))
+	assert.True(t, srv.PasswordLoginEnabled())
+
+	srv, logs, _ = newServerOn(t, h, func(c *Config) { oidcOn(c); c.DisablePasswordLogin = true })
+	assert.False(t, srv.PasswordLoginEnabled())
+	assert.Equal(t, "SSO", srv.OIDCName(), "default button label")
+	assert.Equal(t, []auth.ClaimRequirement{{Name: "groups", Value: "secret-group-value"}}, srv.OIDCRequire())
+	w := warnings(t, logs)
+	assert.True(t, anyContains(w, "--disable-password-login"), string(logs.Bytes()))
+	assert.False(t, anyContains(w, "--oidc-allow-any-user"))
+	all := string(logs.Bytes())
+	assert.Contains(t, all, `"oidc_require":["groups"]`, "claim names are logged")
+	assert.Contains(t, all, `"oidc_issuer":"`+idp.URL()+`"`)
+	assert.Contains(t, all, `"password_login":false`)
+	assert.NotContains(t, all, "secret-group-value", "claim values are never logged")
+	assert.NotContains(t, all, "s3cret-value", "the client secret is never logged")
+
+	sam := ssoUser(t, h, "sam")
+	require.NoError(t, h.st.AddGrant(h.ctx, sam.Principal(), api.RoleAdmin, "*", "test"))
+	_, logs, _ = newServerOn(t, h, func(c *Config) { oidcOn(c); c.DisablePasswordLogin = true })
+	assert.False(t, anyContains(warnings(t, logs), "--disable-password-login"), string(logs.Bytes()))
+
+	srv, logs, _ = newServerOn(t, h, func(*Config) {})
+	assert.Nil(t, srv.OIDC(), "not configured")
+	assert.Empty(t, warnings(t, logs))
+}
+
+func TestOIDCRedirectURL(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	idp := oidctest.New(t)
+	srv, _, _ := newServerOn(t, h, func(c *Config) {
+		c.PublicURL, c.OIDCIssuer, c.OIDCClientID, c.OIDCAllowAnyUser = "https://wn.example/", idp.URL(), "wn", true
+	})
+	require.Eventually(t, srv.OIDC().Ready, 5*time.Second, 10*time.Millisecond)
+	u, err := srv.OIDC().AuthURL("st", "nn", "verifier-verifier-verifier-verifier-verifier")
+	require.NoError(t, err)
+	assert.Contains(t, u, "redirect_uri=https%3A%2F%2Fwn.example%2Fui%2Foidc%2Fcallback")
+}
+
+func TestUsersGauge(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	series := func(method, state string, n int) string {
+		return `whisper_users{method="` + method + `",state="` + state + `"} ` + strconv.Itoa(n)
+	}
+	m := h.metricsText()
+	assert.Contains(t, m, series("password", "active", 1), "bootstrap admin, set at New")
+	assert.Contains(t, m, series("oidc", "active", 0))
+
+	ssoUser(t, h, "sam")
+	ops := h.srv.Ops()
+	_, err := ops.CreateUser(h.ctx, CLIActor(), api.CreateUserRequest{Username: "pat"})
+	require.NoError(t, err)
+	m = h.metricsText()
+	assert.Contains(t, m, series("password", "active", 2))
+	assert.Contains(t, m, series("oidc", "active", 1))
+
+	require.NoError(t, ops.DisableUser(h.ctx, CLIActor(), "sam"))
+	m = h.metricsText()
+	assert.Contains(t, m, series("oidc", "active", 0))
+	assert.Contains(t, m, series("oidc", "disabled", 1))
+
+	require.NoError(t, ops.EnableUser(h.ctx, CLIActor(), "sam"))
+	m = h.metricsText()
+	assert.Contains(t, m, series("oidc", "active", 1))
+	assert.Contains(t, m, series("oidc", "disabled", 0))
+}
+
+func TestEnableUser(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	sam := ssoUser(t, h, "sam")
+	ops := h.srv.Ops()
+	require.NoError(t, ops.DisableUser(h.ctx, CLIActor(), "sam"))
+	require.NoError(t, ops.EnableUser(h.ctx, CLIActor(), "sam"))
+	u, err := h.st.UserByID(h.ctx, sam.ID)
+	require.NoError(t, err)
+	assert.Nil(t, u.DisabledAt)
+	require.NoError(t, ops.EnableUser(h.ctx, CLIActor(), "sam"), "enabling an enabled user is fine")
+	assert.ErrorIs(t, ops.EnableUser(h.ctx, CLIActor(), "nobody"), store.ErrNotFound)
+	ch := h.logs.events(t, obs.EventAdminChange)
+	var enables int
+	for _, e := range ch {
+		if e[obs.FieldAction] == "user.enable" {
+			enables++
+			assert.Equal(t, "user:sam", e[obs.FieldTarget])
+		}
+	}
+	assert.Equal(t, 2, enables, "admin.change logged per enable")
+}
+
+func TestStartSessionLogsLogin(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	sam := ssoUser(t, h, "sam")
+	_, err := h.srv.StartSession(httptest.NewRecorder(), httptest.NewRequest("POST", "/ui/login", nil), sam, "oidc")
+	require.NoError(t, err)
+	ev := h.logs.events(t, obs.EventAuthLogin)
+	require.Len(t, ev, 1)
+	assert.Equal(t, "info", ev[0]["level"])
+	assert.Equal(t, "oidc", ev[0][obs.FieldMethod])
+	assert.Equal(t, "sam", ev[0][obs.FieldUser])
+	assert.NotEmpty(t, ev[0][obs.FieldRemote])
+}
+
+func TestChangePasswordRefusesUnverified(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	sam := ssoUser(t, h, "sam")
+	err := h.srv.ChangePassword(h.ctx, sam, "", "a-brand-new-password")
+	assert.ErrorIs(t, err, ErrBadCredentials)
+	u, err := h.st.UserByID(h.ctx, sam.ID)
+	require.NoError(t, err)
+	assert.Empty(t, u.PasswordHash, "an SSO user never gains a password")
+}
