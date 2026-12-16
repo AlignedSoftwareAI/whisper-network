@@ -218,13 +218,31 @@ func TestOIDCFullFlow(t *testing.T) {
 	assert.Equal(t, 1, n, "one account")
 }
 
+// TestOIDCCookieSecure: with Secure cookies the attempt cookie takes the
+// __Host- prefix, which requires Path=/; the flow still completes.
 func TestOIDCCookieSecure(t *testing.T) {
 	t.Parallel()
-	e, _ := newOIDCEnv(t, func(c *server.Config) { c.CookieSecure = true })
-	resp, _ := e.browser().ssoStartResp("")
-	c := respCookie(resp, oidcCookieName)
+	e, idp := newOIDCEnv(t, func(c *server.Config) { c.CookieSecure = true })
+	idp.SetClaims(samClaims())
+	b := e.browser()
+	resp, _ := b.ssoStartResp("/ui/queues")
+	assert.Nil(t, respCookie(resp, "wn_oidc"))
+	c := respCookie(resp, "__Host-wn_oidc")
 	require.NotNil(t, c)
 	assert.True(t, c.Secure)
+	assert.Equal(t, "/", c.Path)
+	assert.Empty(t, c.Domain)
+	assert.True(t, c.HttpOnly)
+	assert.Equal(t, http.SameSiteLaxMode, c.SameSite)
+
+	code, state := idp.Authorize(resp.Header.Get("Location"))
+	resp, body := b.ssoCallback(code, state)
+	require.Equal(t, http.StatusSeeOther, resp.StatusCode, body)
+	assert.Equal(t, "/ui/queues", resp.Header.Get("Location"))
+	cleared := respCookie(resp, "__Host-wn_oidc")
+	require.NotNil(t, cleared)
+	assert.Equal(t, "/", cleared.Path)
+	assert.Negative(t, cleared.MaxAge)
 }
 
 func TestOIDCFlowLeaksNoSecrets(t *testing.T) {
@@ -460,10 +478,36 @@ func TestOIDCUnavailable(t *testing.T) {
 	resp, body := b.ssoStartResp("")
 	assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
 	assert.Contains(t, body, ssoUnavailable)
+	assert.Equal(t, "5", resp.Header.Get("Retry-After"))
 	assert.Nil(t, respCookie(resp, oidcCookieName))
 	assertRefusal(t, e, "oidc_unavailable", 1, "")
 	_, body = b.get("/ui/login")
 	assert.Contains(t, body, ssoButton, "the button renders while the IdP is down")
+
+	// A callback for an attempt made before the IdP went away (planted
+	// here: start refuses while it is down) is refused the same way.
+	require.NoError(t, e.st.CreateOIDCLogin(e.ctx, store.OIDCLogin{ID: auth.HashToken("planted-cookie"),
+		State: "planted-state", Nonce: "n", Verifier: "v", Next: "/ui/", ExpiresAt: e.clk.Now().Add(time.Minute)}))
+	b.setCookie(oidcCookieName, "planted-cookie")
+	resp, body = b.ssoCallback("some-code", "planted-state")
+	assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+	assert.Equal(t, "5", resp.Header.Get("Retry-After"))
+	assert.Contains(t, body, ssoUnavailable)
+	assertRefusal(t, e, "oidc_unavailable", 2, "")
+}
+
+// TestOIDCCallbackNoCode: a valid attempt redirected back with neither a
+// code nor an error is refused as oidc_token without calling the IdP.
+func TestOIDCCallbackNoCode(t *testing.T) {
+	t.Parallel()
+	e, idp := newOIDCEnv(t)
+	b := e.browser()
+	_, state := idp.Authorize(b.ssoStart(""))
+	resp, body := b.get("/ui/oidc/callback?state=" + url.QueryEscape(state))
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	assert.Contains(t, body, ssoFailed)
+	assertRefusal(t, e, "oidc_token", 1, "")
+	assert.NotContains(t, e.metricsText(), `whisper_oidc_idp_seconds_count{op="exchange"}`, "the IdP is not called")
 }
 
 func TestOIDCStartRateLimited(t *testing.T) {
@@ -693,10 +737,16 @@ func TestUsersPageShowsSignInMethod(t *testing.T) {
 	assert.Contains(t, sam, "sam@example.com")
 	assert.Contains(t, sam, "Sam Quinn")
 	assert.Contains(t, sam, "last sign-in")
+	assert.Contains(t, sam, "Sam Quinn (name from IdP)")
+	assert.Contains(t, sam, "<strong>sam@example.com</strong>", "the verified email is prominent")
+	assert.Contains(t, sam, `hx-confirm="Grant this role to sam? They sign in with SSO (`+idp.URL()+`) as sam@example.com."`)
 	pat := row("pat")
 	assert.Contains(t, pat, "SSO")
 	assert.NotContains(t, pat, "pat@example.com", "only a verified email")
-	assert.Contains(t, pat, "Pat Doe")
+	assert.Contains(t, pat, "Pat Doe (name from IdP)")
+	assert.Contains(t, pat, "(no verified email)")
+	assert.Contains(t, pat, `hx-confirm="Grant this role to pat? They sign in with SSO (`+idp.URL()+`) with no verified email."`)
+	assert.NotContains(t, row("root"), "hx-confirm=\"Grant", "no confirmation for password users")
 	assert.Contains(t, row("root"), "password")
 	assert.NotContains(t, row("root"), "SSO")
 	assert.Contains(t, body, "Sign-in")

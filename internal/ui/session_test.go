@@ -205,6 +205,10 @@ func TestSafeNext(t *testing.T) {
 		"https://evil.example":    "/ui/",
 		"http:/ui/x":              "/ui/",
 		"/ui/%2e%2e/x":            "/ui/", // decodes to /ui/../x
+		"/ui/x/%2e%2e/oidc/start": "/ui/",
+		"/ui/x/%2e%2e/queues":     "/ui/", // a browser resolves encoded dot segments
+		"/ui/x/%2E./queues":       "/ui/",
+		"/ui/x/./queues":          "/ui/",
 		"/ui/../x":                "/ui/",
 		"/ui/\\x":                 "/ui/",
 		"/ui/x\r\nSet-Cookie: a":  "/ui/",

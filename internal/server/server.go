@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -340,12 +341,53 @@ func (c *Config) Validate() error {
 		if c.OIDCClientID == "" {
 			return errors.New("--oidc-issuer requires --oidc-client-id")
 		}
+		if err := validIssuer(c.OIDCIssuer); err != nil {
+			return err
+		}
 		if len(c.OIDCRequire) == 0 && !c.OIDCAllowAnyUser {
 			return errors.New("--oidc-issuer requires --oidc-require (claims every sign-in must carry) " +
 				"or --oidc-allow-any-user (anyone the identity provider authenticates gets an account)")
 		}
 	}
 	return nil
+}
+
+// CheckConfig reports the configuration errors New would: it applies the
+// defaults to a copy of c and validates it. Commands call it while parsing
+// flags, before opening (and migrating) the database.
+func CheckConfig(c Config) error {
+	c.applyDefaults()
+	return c.Validate()
+}
+
+// validIssuer checks --oidc-issuer: an absolute https URL with a host, or
+// http on a loopback host (a local test IdP).
+func validIssuer(issuer string) error {
+	u, err := url.Parse(issuer)
+	if err != nil || u.Host == "" || u.Hostname() == "" || u.Opaque != "" || u.User != nil {
+		return fmt.Errorf("--oidc-issuer %q must be an absolute https:// URL", issuer)
+	}
+	switch u.Scheme {
+	case "https":
+		return nil
+	case "http":
+		if isLoopbackHost(u.Hostname()) {
+			return nil
+		}
+		return fmt.Errorf("--oidc-issuer %q must use https:// (http:// only on a loopback host)", issuer)
+	default:
+		return fmt.Errorf("--oidc-issuer %q must be an absolute https:// URL", issuer)
+	}
+}
+
+// isLoopbackHost reports whether host (no port) is localhost or a loopback
+// IP (127.0.0.0/8, ::1).
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // Deps are the server's collaborators.
@@ -585,6 +627,11 @@ func (s *Server) setupOIDC() {
 		Str(obs.FieldOIDCClientID, cfg.OIDCClientID).Strs(obs.FieldOIDCRequire, names).
 		Bool(obs.FieldOIDCAllowAnyUser, cfg.OIDCAllowAnyUser).Strs(obs.FieldUILoginMethods, methods).
 		Msg("OIDC single sign-on enabled")
+	if pu, err := url.Parse(cfg.PublicURL); err == nil && pu.Scheme == "http" && !isLoopbackHost(pu.Hostname()) {
+		obs.Warn(&s.log, obs.EventServerAuthConfig).Str(obs.FieldSetting, "--public-url").
+			Msg("--public-url is plain http: the authorization code and the session cookie cross the network " +
+				"in cleartext unless a TLS proxy fronts this server")
+	}
 	if cfg.OIDCAllowAnyUser {
 		obs.Warn(&s.log, obs.EventServerAuthConfig).Str(obs.FieldSetting, "--oidc-allow-any-user").
 			Msg("--oidc-allow-any-user: anyone the identity provider authenticates gets an account")

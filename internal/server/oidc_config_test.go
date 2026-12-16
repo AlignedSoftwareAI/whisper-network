@@ -50,6 +50,27 @@ func TestConfigValidateOIDC(t *testing.T) {
 		{"issuer with require", func(c *Config) {
 			c.PublicURL, c.OIDCIssuer, c.OIDCClientID, c.OIDCRequire = "https://wn.example", "https://idp.example", "wn", req
 		}, nil},
+		{"issuer not a URL", func(c *Config) {
+			c.PublicURL, c.OIDCIssuer, c.OIDCClientID, c.OIDCRequire = "https://wn.example", "idp.example", "wn", req
+		}, []string{"--oidc-issuer", "https"}},
+		{"issuer over http", func(c *Config) {
+			c.PublicURL, c.OIDCIssuer, c.OIDCClientID, c.OIDCRequire = "https://wn.example", "http://idp.example", "wn", req
+		}, []string{"--oidc-issuer", "https"}},
+		{"issuer with another scheme", func(c *Config) {
+			c.PublicURL, c.OIDCIssuer, c.OIDCClientID, c.OIDCRequire = "https://wn.example", "ftp://idp.example", "wn", req
+		}, []string{"--oidc-issuer"}},
+		{"issuer without host", func(c *Config) {
+			c.PublicURL, c.OIDCIssuer, c.OIDCClientID, c.OIDCRequire = "https://wn.example", "https:///realms/x", "wn", req
+		}, []string{"--oidc-issuer"}},
+		{"issuer over http on loopback", func(c *Config) {
+			c.PublicURL, c.OIDCIssuer, c.OIDCClientID, c.OIDCRequire = "https://wn.example", "http://127.0.0.1:5556/dex", "wn", req
+		}, nil},
+		{"issuer over http on localhost", func(c *Config) {
+			c.PublicURL, c.OIDCIssuer, c.OIDCClientID, c.OIDCRequire = "https://wn.example", "http://localhost:8080", "wn", req
+		}, nil},
+		{"issuer over http on ::1", func(c *Config) {
+			c.PublicURL, c.OIDCIssuer, c.OIDCClientID, c.OIDCRequire = "https://wn.example", "http://[::1]:8080", "wn", req
+		}, nil},
 		{"issuer with allow-any, password login off", func(c *Config) {
 			c.PublicURL, c.OIDCIssuer, c.OIDCClientID = "https://wn.example", "https://idp.example", "wn"
 			c.OIDCAllowAnyUser, c.DisablePasswordLogin = true, true
@@ -205,6 +226,14 @@ func TestStartupWarnings(t *testing.T) {
 	srv, logs, _ = newServerOn(t, h, func(*Config) {})
 	assert.Nil(t, srv.OIDC(), "not configured")
 	assert.Empty(t, warnings(t, logs))
+
+	// A plain-HTTP public URL off loopback sends the code and the session
+	// cookie in clear.
+	_, logs, _ = newServerOn(t, h, func(c *Config) { oidcOn(c); c.PublicURL = "http://wn.example" })
+	w = warnings(t, logs)
+	assert.True(t, anyContains(w, `"setting":"--public-url"`), string(logs.Bytes()))
+	_, logs, _ = newServerOn(t, h, func(c *Config) { oidcOn(c); c.PublicURL = "http://localhost:8080" })
+	assert.False(t, anyContains(warnings(t, logs), `"setting":"--public-url"`), "loopback is fine")
 }
 
 func TestOIDCRedirectURL(t *testing.T) {

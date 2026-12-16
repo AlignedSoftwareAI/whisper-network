@@ -113,11 +113,17 @@ func (c *ServerCmd) Validate() error {
 	if c.PublicURL != "" && !strings.HasPrefix(c.PublicURL, "http://") && !strings.HasPrefix(c.PublicURL, "https://") {
 		return errors.New("--public-url must start with http:// or https://")
 	}
-	if _, err := c.oidcRequire(); err != nil {
+	if _, _, err := c.storeTuning(); err != nil {
 		return err
 	}
-	_, _, err := c.storeTuning()
-	return err
+	// Everything server.New would refuse, refused now: before the data
+	// directory is prepared, the database migrated or the admin
+	// bootstrapped.
+	cfg, err := c.serverConfig()
+	if err != nil {
+		return err
+	}
+	return server.CheckConfig(cfg)
 }
 
 // oidcRequire parses --oidc-require.

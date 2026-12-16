@@ -23,13 +23,15 @@ type usersView struct {
 
 // userRow is one user with revocable grants. SSO users also show what
 // the IdP last said about them (for administrators to tell accounts
-// apart): the verified email, the display name and the last SSO sign-in.
+// apart): the issuer, the verified email, the display name (the IdP's,
+// labelled so) and the last SSO sign-in. Granting to an SSO user asks for
+// confirmation naming the issuer and verified email.
 type userRow struct {
 	api.User
-	Grants      []grantRow
-	SSO         bool
-	Email, Name string
-	LastSSO     *time.Time
+	Grants              []grantRow
+	SSO                 bool
+	Issuer, Email, Name string
+	LastSSO             *time.Time
 }
 
 // handleUsers lists users (admin, as GET /admin/users).
@@ -67,7 +69,7 @@ func (u *UI) usersView(ctx context.Context, rc *reqCtx) (*usersView, error) {
 		}
 		row := userRow{User: *au}
 		if id, ok := ids[us[i].ID]; ok {
-			row.SSO, row.Email, row.Name, row.LastSSO = true, id.Email, id.Name, id.LastLoginAt
+			row.SSO, row.Issuer, row.Email, row.Name, row.LastSSO = true, id.Issuer, id.Email, id.Name, id.LastLoginAt
 		}
 		for _, g := range au.Grants {
 			row.Grants = append(row.Grants, grantRow{Principal: "user:" + au.Username, Role: g.Role, Scope: g.Scope,

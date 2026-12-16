@@ -144,13 +144,14 @@ func (s *Server) TakeOIDCAttempt(ctx context.Context, cookieValue, state string)
 //
 // Errors: oidc.ErrUnavailable; *oidc.Error (Kind oidc.KindExchange or
 // oidc.KindToken) for a failed exchange; *SignInRefused for a refused
-// person; ErrNoFreeUsername.
+// person; ErrNoFreeUsername; store.ErrInvalid without a code (refuse that
+// before calling: the IdP is not asked).
 func (s *Server) FinishOIDC(ctx context.Context, a *OIDCAttempt, code string) (user *store.User, created bool, err error) {
 	if s.oidc == nil {
 		return nil, false, ErrOIDCNotConfigured
 	}
-	if a == nil {
-		return nil, false, fmt.Errorf("%w: a sign-in attempt is required", store.ErrInvalid)
+	if a == nil || code == "" {
+		return nil, false, fmt.Errorf("%w: an attempt and an authorization code are required", store.ErrInvalid)
 	}
 	id, err := s.oidc.Exchange(ctx, code, a.verifier, a.nonce)
 	if err != nil {

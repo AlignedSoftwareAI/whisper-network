@@ -441,6 +441,10 @@ func (p *Provider) Exchange(ctx context.Context, code, verifier, nonce string) (
 	if nonce == "" || subtle.ConstantTimeCompare([]byte(idt.Nonce), []byte(nonce)) != 1 {
 		return nil, &Error{Kind: KindToken, Op: OpVerify, Err: errors.New("nonce mismatch")}
 	}
+	if idt.Subject == "" {
+		// Accounts are keyed by (issuer, subject): no subject, no account.
+		return nil, &Error{Kind: KindToken, Op: OpVerify, Err: errors.New("id token has no subject")}
+	}
 	claims := map[string]any{}
 	if err := idt.Claims(&claims); err != nil {
 		return nil, &Error{Kind: KindToken, Op: OpVerify, Err: fmt.Errorf("decode claims: %w", err), msg: "id token claims do not decode"}

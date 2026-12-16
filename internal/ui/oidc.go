@@ -3,6 +3,7 @@ package ui
 import (
 	"errors"
 	"net/http"
+	"strconv"
 
 	"github.com/rs/zerolog"
 
@@ -27,9 +28,16 @@ import (
 
 const (
 	// oidcCookieName holds a random value whose sha256 keys the in-flight
-	// sign-in. Scoped to /ui/oidc.
+	// sign-in. Scoped to oidcCookiePath.
 	oidcCookieName = "wn_oidc"
 	oidcCookiePath = "/ui/oidc"
+	// oidcHostCookieName replaces oidcCookieName when cookies are Secure:
+	// the __Host- prefix pins it to this host (no Domain), Secure and
+	// Path=/, which the prefix requires.
+	oidcHostCookieName = "__Host-wn_oidc"
+	// unavailableRetry is the Retry-After, in seconds, of a 503 while the
+	// IdP is not yet discovered.
+	unavailableRetry = 5
 )
 
 // The sign-in methods: the method label of whisper_ui_logins_total.
@@ -120,9 +128,10 @@ func (u *UI) handleOIDCStart(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, authURL, http.StatusFound)
 }
 
-// unavailableRefusal returns the refusal shown while the IdP is not yet
-// discovered.
+// unavailableRefusal sets Retry-After and returns the refusal shown while
+// the IdP is not yet discovered.
 func unavailableRefusal(w http.ResponseWriter) refusal {
+	w.Header().Set("Retry-After", strconv.Itoa(unavailableRetry))
 	return refusal{method: loginOIDC, outcome: obs.LoginOIDCUnavailable, status: http.StatusServiceUnavailable,
 		msg: msgSSOUnavailable}
 }
@@ -141,7 +150,7 @@ func (u *UI) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	u.setOIDCCookie(w, "", -1)
 
 	var cookie string
-	if c, err := r.Cookie(oidcCookieName); err == nil {
+	if c, err := r.Cookie(u.oidcCookie()); err == nil {
 		cookie = c.Value
 	}
 	view := u.newLoginView("/ui/")
@@ -171,7 +180,16 @@ func (u *UI) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		refuse(refusal{outcome: obs.LoginOIDCIdPError, status: http.StatusBadRequest, msg: msgSSOCancelled(u.srv.OIDCName())})
 		return
 	}
-	user, created, err := u.srv.FinishOIDC(ctx, attempt, q.Get("code"))
+	code := q.Get("code")
+	if code == "" {
+		// Neither a code nor an error: a malformed redirect. Refused
+		// without calling the IdP.
+		refuse(refusal{outcome: obs.LoginOIDCToken, status: http.StatusBadRequest, msg: msgSSOFailed,
+			fields: func(ev *zerolog.Event) { ev.Str(obs.FieldError, "callback has no authorization code") }})
+		return
+	}
+
+	user, created, err := u.srv.FinishOIDC(ctx, attempt, code)
 	var refused *server.SignInRefused
 	switch {
 	case errors.Is(err, oidc.ErrUnavailable):
@@ -234,9 +252,23 @@ func exchangeRefusal(oe *oidc.Error) refusal {
 	return f
 }
 
-// setOIDCCookie sets wn_oidc for maxAge seconds; a negative maxAge clears
-// it.
+// oidcCookie is the attempt cookie's name: __Host-wn_oidc when cookies
+// are Secure, else wn_oidc.
+func (u *UI) oidcCookie() string {
+	if u.srv.CookieSecure() {
+		return oidcHostCookieName
+	}
+	return oidcCookieName
+}
+
+// setOIDCCookie sets the attempt cookie for maxAge seconds; a negative
+// maxAge clears it. With Secure cookies it is __Host-wn_oidc on Path=/
+// (the prefix's rule), else wn_oidc scoped to /ui/oidc.
 func (u *UI) setOIDCCookie(w http.ResponseWriter, value string, maxAge int) {
-	http.SetCookie(w, &http.Cookie{Name: oidcCookieName, Value: value, Path: oidcCookiePath, MaxAge: maxAge,
-		HttpOnly: true, Secure: u.srv.CookieSecure(), SameSite: http.SameSiteLaxMode})
+	c := &http.Cookie{Name: oidcCookieName, Value: value, Path: oidcCookiePath, MaxAge: maxAge,
+		HttpOnly: true, SameSite: http.SameSiteLaxMode}
+	if u.srv.CookieSecure() {
+		c.Name, c.Path, c.Secure = oidcHostCookieName, "/", true
+	}
+	http.SetCookie(w, c)
 }

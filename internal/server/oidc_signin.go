@@ -66,7 +66,8 @@ var errAlreadyLinked = errors.New("identity already linked")
 // refreshed, unless disabled: then nothing changes and the error is a
 // *SignInRefused{Outcome: obs.LoginDisabled} (errors.Is ErrUserDisabled).
 // An unlinked identity gets a new passwordless user with no grants, named
-// from the identity's claims (auth.DeriveUsername) and suffixed -2, -3, ... when taken; it
+// from the identity's claims (auth.DeriveUsername; the email's local part
+// only when the email is verified) and suffixed -2, -3, ... when taken; it
 // is audited as user.create by the new user with details
 // {"via":"oidc","issuer":...}. The email is stored only when the IdP says
 // it is verified. No free username is ErrNoFreeUsername.
@@ -88,7 +89,9 @@ func (o *Ops) OIDCSignIn(ctx context.Context, id *oidc.Identity) (*store.User, b
 		return nil, false, err
 	}
 
-	base := auth.DeriveUsername(id.PreferredUsername, id.Email, id.Subject)
+	// An unverified email could name the account after someone else's
+	// address: only a verified one may supply the username.
+	base := auth.DeriveUsername(id.PreferredUsername, verifiedEmail(id), id.Subject)
 	for n := 1; n <= oidcUsernameAttempts; n++ {
 		u, err := o.oidcCreate(ctx, id, auth.UsernameCandidate(base, n))
 		switch {

@@ -229,10 +229,13 @@ func (u *UI) handlePassword(w http.ResponseWriter, r *http.Request, rc *reqCtx) 
 	return nil
 }
 
-// safeNext returns next if it is a local UI path, else "/ui/". It refuses
-// anything with a scheme or host (including protocol-relative "//host" and
-// backslash tricks), paths that leave /ui/ once cleaned, and the login and
-// logout pages themselves and the single sign-on endpoints. It is the only gate against open redirects.
+// safeNext returns next if it is a local UI path, else "/ui/". It is the
+// only gate against open redirects. It refuses anything with a scheme or
+// host (including protocol-relative "//host" and backslash tricks), any
+// dot segment, literal or percent-encoded (a browser resolves "%2e%2e"
+// too, so the path it follows could differ from the one checked), paths
+// outside /ui/, the login and logout pages and the single sign-on
+// endpoints.
 func safeNext(next string) string {
 	const home = "/ui/"
 	if next == "" || !strings.HasPrefix(next, home) || strings.ContainsAny(next, "\\\r\n\t") {
@@ -241,6 +244,11 @@ func safeNext(next string) string {
 	pu, err := url.Parse(next)
 	if err != nil || pu.Scheme != "" || pu.Host != "" || pu.User != nil || pu.Opaque != "" {
 		return home
+	}
+	for _, seg := range strings.Split(pu.Path, "/") {
+		if seg == "." || seg == ".." {
+			return home
+		}
 	}
 	clean := path.Clean(pu.Path)
 	if !strings.HasPrefix(clean+"/", home) || strings.HasPrefix(clean, "//") {

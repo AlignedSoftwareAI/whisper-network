@@ -2,6 +2,7 @@ package program
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -199,7 +200,9 @@ type AdminGrantCmd struct {
 	Revoke    bool     `help:"Revoke the grants instead"`
 }
 
-// Run applies the grants.
+// Run applies the grants. Granting to a single sign-on user also prints,
+// on stderr, the identity the account is linked to, so the admin can check
+// it is the person they mean (a username alone can be misleading).
 func (c *AdminGrantCmd) Run(ctx context.Context, logger zerolog.Logger) error {
 	grants, err := parseGrants(c.Grant)
 	if err != nil {
@@ -220,7 +223,36 @@ func (c *AdminGrantCmd) Run(ctx context.Context, logger zerolog.Logger) error {
 			return fmt.Errorf("%s=%s: %w", g.Role, g.Scope, err)
 		}
 	}
-	return nil
+	if c.Revoke {
+		return nil
+	}
+	return printSSOIdentity(ctx, env, c.Principal)
+}
+
+// printSSOIdentity writes the identity a user:<name> principal is linked
+// to, if any, to env.errOut: its issuer and verified email.
+func printSSOIdentity(ctx context.Context, env *adminEnv, principal string) error {
+	name, ok := strings.CutPrefix(principal, "user:")
+	if !ok {
+		return nil
+	}
+	u, err := env.st.UserByUsername(ctx, name)
+	if err != nil {
+		return err
+	}
+	id, err := env.st.IdentityByUser(ctx, u.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil // a password user
+	}
+	if err != nil {
+		return err
+	}
+	email := "(no verified email)"
+	if id.Email != "" {
+		email = "verified email " + id.Email
+	}
+	_, err = fmt.Fprintf(env.errOut, "%s signs in with SSO: issuer %s, %s\n", principal, id.Issuer, email)
+	return err
 }
 
 // AdminListWorkersCmd lists workers.

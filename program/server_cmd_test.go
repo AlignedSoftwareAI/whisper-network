@@ -128,10 +128,8 @@ func TestServerCmdValidation(t *testing.T) {
 		{"--failed-retention-max-disk", "120%"},
 		{"--failed-retention-max-disk", "lots"},
 	} {
-		opts, err := parse(t, append([]string{"server"}, args...)...)
-		require.NoError(t, err)
-		_, err = opts.Server.serverConfig()
-		assert.Error(t, err, args)
+		_, err := parse(t, append([]string{"server"}, args...)...)
+		assert.Error(t, err, args, "refused while parsing flags")
 	}
 }
 
@@ -356,6 +354,7 @@ func TestServerCmdOIDCFlags(t *testing.T) {
 }
 
 func TestServerCmdOIDCEnv(t *testing.T) {
+	t.Setenv("WHISPER_PUBLIC_URL", "https://wn.example")
 	t.Setenv("WHISPER_OIDC_ISSUER", "https://idp.example")
 	t.Setenv("WHISPER_OIDC_CLIENT_ID", "wn")
 	t.Setenv("WHISPER_OIDC_CLIENT_SECRET", "s3cret")
@@ -387,8 +386,9 @@ func TestServerCmdOIDCRequireInvalid(t *testing.T) {
 	}
 }
 
-// TestServerCmdOIDCCombinations: Config.Validate's refusals reach the
-// command (server.New runs it), naming the flags.
+// TestServerCmdOIDCCombinations: Config.Validate's refusals fail the
+// command at parse time, before any migration or bootstrap, naming the
+// flags.
 func TestServerCmdOIDCCombinations(t *testing.T) {
 	for name, tc := range map[string]struct {
 		args []string
@@ -399,12 +399,10 @@ func TestServerCmdOIDCCombinations(t *testing.T) {
 		"issuer without gate": {[]string{"--public-url", "https://wn.example", "--oidc-issuer", "https://idp.example",
 			"--oidc-client-id", "wn"}, "--oidc-allow-any-user"},
 		"password off without issuer": {[]string{"--disable-password-login"}, "--oidc-issuer"},
+		"issuer over http": {[]string{"--public-url", "https://wn.example", "--oidc-issuer", "http://idp.example",
+			"--oidc-client-id", "wn", "--oidc-allow-any-user"}, "--oidc-issuer"},
 	} {
-		opts, err := parse(t, append([]string{"server"}, tc.args...)...)
-		require.NoError(t, err, name)
-		cfg, err := opts.Server.serverConfig()
-		require.NoError(t, err, name)
-		err = cfg.Validate()
+		_, err := parse(t, append([]string{"server"}, tc.args...)...)
 		require.Error(t, err, name)
 		assert.Contains(t, err.Error(), tc.want, name)
 	}

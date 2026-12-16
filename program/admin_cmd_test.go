@@ -42,6 +42,8 @@ func runAdmin(t *testing.T, data string, args ...string) (stdout, stderr string,
 				err = opts.Admin.ResetPassword.Run(ctx, zerolog.Nop())
 			case "enable-user":
 				err = opts.Admin.EnableUser.Run(ctx, zerolog.Nop())
+			case "grant":
+				err = opts.Admin.Grant.Run(ctx, zerolog.Nop())
 			default:
 				t.Fatalf("runAdmin: unhandled %q", args[0])
 			}
@@ -127,4 +129,39 @@ func TestAdminCreateUserPasswordLoginOff(t *testing.T) {
 	_, errOut, err = runAdmin(t, data, "create-user", "--username", "carol")
 	require.NoError(t, err)
 	assert.Contains(t, errOut, note, "the server's environment variable is honoured")
+}
+
+// TestAdminGrantSSOUser: granting to a single sign-on user prints the
+// identity it is linked to, so the admin can check it is the right person.
+func TestAdminGrantSSOUser(t *testing.T) {
+	data := filepath.Join(t.TempDir(), "data")
+	ctx := context.Background()
+	_, _, err := runAdmin(t, data, "create-user", "--username", "pw-user")
+	require.NoError(t, err)
+	ops, done := adminOps(t, data)
+	_, _, err = ops.OIDCSignIn(ctx, &oidc.Identity{Issuer: "https://idp.example", Subject: "s-1",
+		PreferredUsername: "sam", Email: "sam@example.com", EmailVerified: true})
+	require.NoError(t, err)
+	_, _, err = ops.OIDCSignIn(ctx, &oidc.Identity{Issuer: "https://idp.example", Subject: "s-2",
+		PreferredUsername: "pat", Email: "pat@example.com"})
+	require.NoError(t, err)
+	done()
+
+	out, errOut, err := runAdmin(t, data, "grant", "--principal", "user:sam", "--grant", "admin=*")
+	require.NoError(t, err)
+	assert.Empty(t, out)
+	assert.Contains(t, errOut, "user:sam signs in with SSO: issuer https://idp.example, verified email sam@example.com")
+
+	_, errOut, err = runAdmin(t, data, "grant", "--principal", "user:pat", "--grant", "admin=*")
+	require.NoError(t, err)
+	assert.Contains(t, errOut, "user:pat signs in with SSO: issuer https://idp.example, (no verified email)")
+	assert.NotContains(t, errOut, "pat@example.com")
+
+	_, errOut, err = runAdmin(t, data, "grant", "--principal", "user:pw-user", "--grant", "admin=*")
+	require.NoError(t, err)
+	assert.NotContains(t, errOut, "SSO", "nothing for a password user")
+
+	_, errOut, err = runAdmin(t, data, "grant", "--principal", "user:sam", "--grant", "admin=*", "--revoke")
+	require.NoError(t, err)
+	assert.NotContains(t, errOut, "SSO", "only when granting")
 }

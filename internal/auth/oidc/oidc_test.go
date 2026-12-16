@@ -236,6 +236,59 @@ func TestExchangeRejects(t *testing.T) {
 	}
 }
 
+func TestExchangeEmptySubject(t *testing.T) {
+	f := oidctest.New(t)
+	f.SetClaims(map[string]any{"sub": ""})
+	h := ready(t, f)
+	id, err, _ := h.login(t, nil)
+	assert.Nil(t, id)
+	var oe *Error
+	require.ErrorAs(t, err, &oe)
+	assert.Equal(t, KindToken, oe.Kind)
+	assert.Equal(t, OpVerify, oe.Op)
+	assert.Equal(t, "oidc verify: token: id token has no subject", err.Error())
+}
+
+// TestResponseBodyCap: IdP responses are cut off past 1 MiB.
+func TestResponseBodyCap(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := maxBody
+		if r.URL.Path == "/big" {
+			n++
+		}
+		_, _ = w.Write(bytes.Repeat([]byte("x"), n))
+	}))
+	defer srv.Close()
+	c := httpClient(nil)
+	get := func(path string) ([]byte, error) {
+		resp, err := c.Get(srv.URL + path)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		return io.ReadAll(resp.Body)
+	}
+	b, err := get("/ok")
+	require.NoError(t, err)
+	assert.Len(t, b, maxBody)
+	b, err = get("/big")
+	assert.ErrorIs(t, err, errBodyTooLarge)
+	assert.Len(t, b, maxBody, "never more than the cap")
+}
+
+// TestExchangeUserinfoTooLarge: an oversized userinfo answer is an
+// invalid response.
+func TestExchangeUserinfoTooLarge(t *testing.T) {
+	f := oidctest.New(t)
+	f.SetUserinfo(map[string]any{"padding": strings.Repeat("p", maxBody)})
+	h := ready(t, f)
+	id, err, _ := h.login(t, nil)
+	assert.Nil(t, id)
+	var oe *Error
+	require.ErrorAs(t, err, &oe)
+	assert.Equal(t, KindExchange, oe.Kind)
+	assert.Equal(t, OpUserinfo, oe.Op)
+	assert.Contains(t, scrape(t, h.m), `whisper_oidc_idp_errors_total{op="userinfo",kind="invalid_response"} 1`+"\n")
+}
+
 func TestExchangeEmailVerifiedString(t *testing.T) {
 	for _, tc := range []struct {
 		v    any

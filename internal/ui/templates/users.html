@@ -19,15 +19,15 @@
     <tr>
       <td>{{.Username}}</td>
       <td>{{if .SSO}}SSO
-        {{with .Email}}<div class="muted">{{.}}</div>{{end}}
-        {{with .Name}}<div class="muted">{{.}}</div>{{end}}
+        <div>{{with .Email}}<strong>{{.}}</strong>{{else}}<span class="muted">(no verified email)</span>{{end}}</div>
+        {{with .Name}}<div class="muted">{{.}} (name from IdP)</div>{{end}}
         <div class="muted">last sign-in {{whenp .LastSSO}}</div>
       {{else}}password{{end}}</td>
       <td>{{if .Disabled}}<span class="badge state-rejected">disabled</span>{{else if .MustChangePassword}}<span class="badge state-pending">must change password</span>{{else}}active{{end}}</td>
       <td>
         {{range .Grants}}<div class="chip">{{.Role}} {{.Scope}}{{if .CanRevoke}}{{template "revoke" (dict "G" . "CSRF" $.CSRF "Back" "/ui/users")}}{{end}}</div>{{else}}<span class="muted">none</span>{{end}}
         {{if not .Disabled}}
-        <form method="post" action="/ui/grants" class="row compact">
+        <form method="post" action="/ui/grants" class="row compact"{{if .SSO}} hx-post="/ui/grants" hx-confirm="Grant this role to {{.Username}}? They sign in with SSO ({{.Issuer}}) {{with .Email}}as {{.}}{{else}}with no verified email{{end}}."{{end}}>
           {{template "csrf" $.CSRF}}
           <input type="hidden" name="principal" value="user:{{.Username}}">
           <input type="hidden" name="back" value="/ui/users">

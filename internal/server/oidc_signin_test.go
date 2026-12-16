@@ -431,3 +431,20 @@ func TestBeginOIDCBeforeDiscovery(t *testing.T) {
 	_, _, err := srv.BeginOIDC(h.ctx, "/ui/")
 	assert.ErrorIs(t, err, oidc.ErrUnavailable, "discovery starts with Start")
 }
+
+// TestOIDCSignInUnverifiedEmailNoUsername: an unverified email never names
+// the account, so nobody can squat a username from someone else's address.
+func TestOIDCSignInUnverifiedEmailNoUsername(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	id := &oidc.Identity{Issuer: testIssuer, Subject: "sub-squat", Email: "victim@corp.example"}
+	u, created, err := h.srv.Ops().OIDCSignIn(h.ctx, id)
+	require.NoError(t, err)
+	require.True(t, created)
+	assert.True(t, strings.HasPrefix(u.Username, "oidc-"), u.Username)
+
+	id = &oidc.Identity{Issuer: testIssuer, Subject: "sub-victim", Email: "victim@corp.example", EmailVerified: true}
+	u, _, err = h.srv.Ops().OIDCSignIn(h.ctx, id)
+	require.NoError(t, err)
+	assert.Equal(t, "victim", u.Username, "a verified email may name the account")
+}
