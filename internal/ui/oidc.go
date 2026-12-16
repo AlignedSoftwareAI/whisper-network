@@ -2,6 +2,7 @@ package ui
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 
@@ -55,6 +56,8 @@ const (
 	msgSSOExpired     = "That sign-in expired. Try again."
 	msgSSOFailed      = "Sign-in failed. Try again."
 	msgSSONotAllowed  = "Your account is not allowed to use this service."
+	// msgSSOCancelled is a format: the IdP's name (Config.OIDCName).
+	msgSSOCancelled = "Sign-in was cancelled or refused by %s."
 )
 
 // refusal is a refused sign-in: counted, logged as auth.denied and (unless
@@ -177,7 +180,7 @@ func (u *UI) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		obs.Warn(&u.log, obs.EventOIDCIdPError).Str(obs.FieldOp, oidc.OpAuthorize).
 			Str(obs.FieldError, oidc.IdPErrorText(code, q.Get("error_description"))).
 			Msg("identity provider returned an error")
-		refuse(refusal{outcome: obs.LoginOIDCIdPError, status: http.StatusBadRequest, msg: msgSSOCancelled(u.srv.OIDCName())})
+		refuse(refusal{outcome: obs.LoginOIDCIdPError, status: http.StatusBadRequest, msg: fmt.Sprintf(msgSSOCancelled, u.srv.OIDCName())})
 		return
 	}
 	code := q.Get("code")
@@ -235,9 +238,6 @@ func (u *UI) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	u.srv.Metrics().UILogin(loginOIDC, obs.LoginOK)
 	http.Redirect(w, r, view.Next, http.StatusSeeOther)
 }
-
-// msgSSOCancelled is the message for an IdP's error redirect.
-func msgSSOCancelled(idp string) string { return "Sign-in was cancelled or refused by " + idp + "." }
 
 // exchangeRefusal maps a failed exchange to its outcome and status: 502
 // (oidc_exchange) when the IdP call failed, 400 (oidc_token) when its
