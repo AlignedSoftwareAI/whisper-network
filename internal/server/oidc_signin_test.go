@@ -42,7 +42,7 @@ func TestOIDCSignInCreates(t *testing.T) {
 	id := oidcIdentity("subject-0xC0FFEE", "alice")
 	mark := h.auditMark()
 
-	u, created, err := h.srv.Ops().OIDCSignIn(h.ctx, id, "192.0.2.7")
+	u, created, err := h.srv.Ops().OIDCSignIn(h.ctx, id)
 	require.NoError(t, err)
 	assert.True(t, created)
 	assert.Equal(t, "alice", u.Username)
@@ -90,7 +90,7 @@ func TestOIDCSignInExisting(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t)
 	id := oidcIdentity("sub-1", "bob")
-	u1, created, err := h.srv.Ops().OIDCSignIn(h.ctx, id, "192.0.2.7")
+	u1, created, err := h.srv.Ops().OIDCSignIn(h.ctx, id)
 	require.NoError(t, err)
 	require.True(t, created)
 	first, err := h.st.IdentityByUser(h.ctx, u1.ID)
@@ -100,7 +100,7 @@ func TestOIDCSignInExisting(t *testing.T) {
 	mark := h.auditMark()
 	again := *id
 	again.Email, again.Name, again.PreferredUsername = "robert@new.example", "Robert", "robert"
-	u2, created, err := h.srv.Ops().OIDCSignIn(h.ctx, &again, "192.0.2.8")
+	u2, created, err := h.srv.Ops().OIDCSignIn(h.ctx, &again)
 	require.NoError(t, err)
 	assert.False(t, created)
 	assert.Equal(t, u1.ID, u2.ID)
@@ -125,7 +125,7 @@ func TestOIDCSignInNeverMatchesByName(t *testing.T) {
 	require.NoError(t, err)
 
 	mark := h.auditMark()
-	u, created, err := h.srv.Ops().OIDCSignIn(h.ctx, oidcIdentity("sub-dewey", "dewey"), "192.0.2.7")
+	u, created, err := h.srv.Ops().OIDCSignIn(h.ctx, oidcIdentity("sub-dewey", "dewey"))
 	require.NoError(t, err)
 	assert.True(t, created)
 	assert.Equal(t, "dewey-2", u.Username)
@@ -142,7 +142,7 @@ func TestOIDCSignInDisabled(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t)
 	id := oidcIdentity("sub-carol", "carol")
-	u, _, err := h.srv.Ops().OIDCSignIn(h.ctx, id, "192.0.2.7")
+	u, _, err := h.srv.Ops().OIDCSignIn(h.ctx, id)
 	require.NoError(t, err)
 	before, err := h.st.IdentityByUser(h.ctx, u.ID)
 	require.NoError(t, err)
@@ -152,7 +152,7 @@ func TestOIDCSignInDisabled(t *testing.T) {
 	mark := h.auditMark()
 	again := *id
 	again.Email = "changed@corp.example"
-	got, created, err := h.srv.Ops().OIDCSignIn(h.ctx, &again, "192.0.2.7")
+	got, created, err := h.srv.Ops().OIDCSignIn(h.ctx, &again)
 	require.ErrorIs(t, err, ErrUserDisabled)
 	assert.Nil(t, got)
 	assert.False(t, created)
@@ -172,7 +172,7 @@ func TestOIDCSignInUnverifiedEmail(t *testing.T) {
 	h := newHarness(t)
 	id := oidcIdentity("sub-dave", "dave")
 	id.EmailVerified = false
-	u, created, err := h.srv.Ops().OIDCSignIn(h.ctx, id, "192.0.2.7")
+	u, created, err := h.srv.Ops().OIDCSignIn(h.ctx, id)
 	require.NoError(t, err)
 	require.True(t, created)
 	ident, err := h.st.IdentityByUser(h.ctx, u.ID)
@@ -181,14 +181,14 @@ func TestOIDCSignInUnverifiedEmail(t *testing.T) {
 
 	// A verified email later is stored; unverified again clears it.
 	id.EmailVerified = true
-	_, _, err = h.srv.Ops().OIDCSignIn(h.ctx, id, "192.0.2.7")
+	_, _, err = h.srv.Ops().OIDCSignIn(h.ctx, id)
 	require.NoError(t, err)
 	ident, err = h.st.IdentityByUser(h.ctx, u.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "dave@corp.example", ident.Email)
 
 	id.EmailVerified = false
-	_, _, err = h.srv.Ops().OIDCSignIn(h.ctx, id, "192.0.2.7")
+	_, _, err = h.srv.Ops().OIDCSignIn(h.ctx, id)
 	require.NoError(t, err)
 	ident, err = h.st.IdentityByUser(h.ctx, u.ID)
 	require.NoError(t, err)
@@ -199,7 +199,7 @@ func TestOIDCSignInDerivedUsername(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t)
 	id := &oidc.Identity{Issuer: testIssuer, Subject: "opaque-subject"}
-	u, created, err := h.srv.Ops().OIDCSignIn(h.ctx, id, "192.0.2.7")
+	u, created, err := h.srv.Ops().OIDCSignIn(h.ctx, id)
 	require.NoError(t, err)
 	require.True(t, created)
 	assert.True(t, strings.HasPrefix(u.Username, "oidc-"), u.Username)
@@ -218,13 +218,18 @@ func TestOIDCSignInUsernamesExhausted(t *testing.T) {
 		require.NoError(t, err)
 	}
 	mark := h.auditMark()
-	u, created, err := h.srv.Ops().OIDCSignIn(h.ctx, oidcIdentity("sub-erin", "erin"), "192.0.2.7")
-	require.Error(t, err)
+	u, created, err := h.srv.Ops().OIDCSignIn(h.ctx, oidcIdentity("sub-erin", "erin"))
+	require.ErrorIs(t, err, store.ErrConflict)
 	assert.NotErrorIs(t, err, ErrUserDisabled)
 	assert.Nil(t, u)
 	assert.False(t, created)
 	assert.Empty(t, h.auditSince(mark))
 	assert.NotContains(t, err.Error(), "sub-erin")
+	require.NoError(t, h.st.InTx(h.ctx, func(tx *store.Tx) error {
+		_, err := tx.IdentityBySubject(h.ctx, testIssuer, "sub-erin")
+		assert.ErrorIs(t, err, store.ErrNotFound, "nothing was created")
+		return nil
+	}))
 }
 
 // TestOIDCSignInConcurrentFirst races first sign-ins of one subject on real
@@ -250,7 +255,7 @@ func TestOIDCSignInConcurrentFirst(t *testing.T) {
 				defer wg.Done()
 				<-start
 				cp := *id
-				users[i], creates[i], errs[i] = h.srv.Ops().OIDCSignIn(h.ctx, &cp, "192.0.2.7")
+				users[i], creates[i], errs[i] = h.srv.Ops().OIDCSignIn(h.ctx, &cp)
 			}()
 		}
 		close(start)

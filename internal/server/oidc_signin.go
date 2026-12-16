@@ -38,11 +38,7 @@ var errAlreadyLinked = errors.New("identity already linked")
 // Concurrent first sign-ins of one subject end with one user: each create
 // attempt re-checks the link inside its transaction, and a loser signs in
 // as the winner's user with created false.
-//
-// remoteIP is accepted for the caller's convenience but recorded nowhere:
-// user.create carries only via and issuer, and the session's auth.login
-// (StartSession) records the address.
-func (o *Ops) OIDCSignIn(ctx context.Context, id *oidc.Identity, remoteIP string) (u *store.User, created bool, err error) {
+func (o *Ops) OIDCSignIn(ctx context.Context, id *oidc.Identity) (*store.User, bool, error) {
 	if id == nil || id.Issuer == "" || id.Subject == "" {
 		return nil, false, fmt.Errorf("%w: oidc identity needs an issuer and a subject", store.ErrInvalid)
 	}
@@ -65,6 +61,9 @@ func (o *Ops) OIDCSignIn(ctx context.Context, id *oidc.Identity, remoteIP string
 			return u, true, nil
 		case errors.Is(err, errAlreadyLinked), errors.Is(err, store.ErrIdentityExists):
 			// ErrIdentityExists wraps ErrConflict, so it is checked first.
+			// It is defensive: unreachable while write transactions
+			// serialize (BEGIN IMMEDIATE) and oidcCreate re-checks the link
+			// inside its transaction, which yields errAlreadyLinked instead.
 			u, err := o.oidcLinked(ctx, id)
 			if err != nil {
 				return nil, false, err
@@ -96,7 +95,12 @@ func (o *Ops) oidcLinked(ctx context.Context, id *oidc.Identity) (*store.User, e
 		// commits; a disable that lands after it is caught when the
 		// session starts (CreateSession confirms the user is enabled).
 		if u, err = o.Store.UserByID(ctx, ident.UserID); err != nil {
-			return err
+			if errors.Is(err, store.ErrNotFound) {
+				// A linked identity without its user is corruption, not
+				// "not linked": never fall through to creating another.
+				return fmt.Errorf("oidc sign-in: identity is linked to missing user %d", ident.UserID)
+			}
+			return fmt.Errorf("oidc sign-in: load linked user %d: %w", ident.UserID, err)
 		}
 		if u.DisabledAt != nil {
 			return ErrUserDisabled
