@@ -58,6 +58,10 @@ func (s *Server) OIDCRequire() []auth.ClaimRequirement { return s.cfg.OIDCRequir
 // PasswordLoginEnabled reports whether the UI accepts password sign-in.
 func (s *Server) PasswordLoginEnabled() bool { return !s.cfg.DisablePasswordLogin }
 
+// CookieSecure reports whether UI cookies carry the Secure attribute
+// (Config.CookieSecure).
+func (s *Server) CookieSecure() bool { return s.cfg.CookieSecure }
+
 // Store returns the server's store, for UI reads.
 func (s *Server) Store() *store.Store { return s.st }
 

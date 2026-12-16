@@ -145,11 +145,13 @@ var columns = map[string]column{
 	"activity.target": {Label: "Target", Help: "What it acted on."},
 
 	// Users.
-	"users.user":    {Label: "User", Help: "The user's sign-in name."},
+	"users.user": {Label: "User", Help: "The user's sign-in name."},
+	"users.signin": {Label: "Sign-in", Help: "How the user signs in: password, or SSO (single sign-on through the identity provider). " +
+		"For SSO users, the verified email and the name the identity provider last sent, and the last SSO sign-in."},
 	"users.status":  {Label: "Status", Help: "active; must change password at next sign-in; or disabled."},
 	"users.roles":   {Label: "Roles", Help: "The user's grants: a role on a scope (*, a queue or a worker).", More: designDoc + "#5-authorization"},
 	"users.created": {Label: "Created", Help: "When the user was created."},
-	"users.actions": {Label: "Actions", Help: "Disable the user, ending their sessions."},
+	"users.actions": {Label: "Actions", Help: "Disable the user, ending their sessions; or enable a disabled user again."},
 
 	// Grant matrix.
 	"matrix.queue": {Label: "Queue", Help: "Roles in this row apply to this queue only."},

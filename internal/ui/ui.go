@@ -80,6 +80,8 @@ func (u *UI) routes() *http.ServeMux {
 	m.HandleFunc("GET /ui/static/{name}", u.handleStatic)
 	m.HandleFunc("GET /ui/login", u.handleLoginForm)
 	m.HandleFunc("POST /ui/login", u.handleLogin)
+	m.HandleFunc("GET /ui/oidc/start", u.handleOIDCStart)
+	m.HandleFunc("GET /ui/oidc/callback", u.handleOIDCCallback)
 	m.Handle("POST /ui/logout", u.authed(u.handleLogout))
 	m.Handle("GET /ui/password", u.authed(u.handlePasswordForm))
 	m.Handle("POST /ui/password", u.authed(u.handlePassword))
@@ -107,6 +109,7 @@ func (u *UI) routes() *http.ServeMux {
 	m.Handle("GET /ui/users", u.authed(u.handleUsers))
 	m.Handle("POST /ui/users", u.authed(u.handleCreateUser))
 	m.Handle("POST /ui/users/{name}/disable", u.authed(u.handleDisableUser))
+	m.Handle("POST /ui/users/{name}/enable", u.authed(u.handleEnableUser))
 
 	m.Handle("GET /ui/clients", u.authed(u.handleClients))
 	m.Handle("POST /ui/clients", u.authed(u.handleCreateClient))
@@ -190,7 +193,10 @@ func (u *UI) authed(h handler) http.Handler {
 			u.fail(w, r, rc, u.deny(r, rc, "missing or bad CSRF token"))
 			return
 		}
-		if user.MustChangePassword && r.URL.Path != "/ui/password" && r.URL.Path != "/ui/logout" {
+		// The forced change applies only where a change is possible: not to
+		// a single sign-on user, nor while password sign-in is off (that
+		// would loop between here and /ui/password).
+		if user.MustChangePassword && u.passwordChangeable(user) && r.URL.Path != "/ui/password" && r.URL.Path != "/ui/logout" {
 			u.redirect(w, r, "/ui/password")
 			return
 		}

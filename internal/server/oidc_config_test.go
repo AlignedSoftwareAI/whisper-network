@@ -17,6 +17,7 @@ import (
 	"github.com/deweysasser/whisper-network/internal/auth"
 	"github.com/deweysasser/whisper-network/internal/auth/oidc/oidctest"
 	"github.com/deweysasser/whisper-network/internal/obs"
+	"github.com/deweysasser/whisper-network/internal/obs/obstest"
 	"github.com/deweysasser/whisper-network/internal/store"
 )
 
@@ -180,7 +181,8 @@ func TestStartupWarnings(t *testing.T) {
 	all := string(logs.Bytes())
 	assert.Contains(t, all, `"oidc_require":["groups"]`, "claim names are logged")
 	assert.Contains(t, all, `"oidc_issuer":"`+idp.URL()+`"`)
-	assert.Contains(t, all, `"password_login":false`)
+	assert.Contains(t, all, `"ui_login_methods":["oidc"]`)
+	obstest.AssertClean(t, logs.Bytes())
 	assert.NotContains(t, all, "secret-group-value", "claim values are never logged")
 	assert.NotContains(t, all, "s3cret-value", "the client secret is never logged")
 

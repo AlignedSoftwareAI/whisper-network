@@ -60,7 +60,8 @@ func TestLogin(t *testing.T) {
 		assert.NotContains(t, logs, "mallory")
 		denied := e.logs.events(t, obs.EventAuthDenied)
 		require.NotEmpty(t, denied)
-		assert.Equal(t, "bad credentials", denied[len(denied)-1][obs.FieldReason])
+		assert.Equal(t, "bad_credentials", denied[len(denied)-1][obs.FieldReason])
+		assert.Equal(t, "password", denied[len(denied)-1][obs.FieldMethod])
 		assert.Equal(t, "/ui/login", denied[len(denied)-1][obs.FieldRoute])
 	})
 

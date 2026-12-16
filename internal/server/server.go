@@ -572,9 +572,16 @@ func (s *Server) startOIDC() {
 	for i, r := range cfg.OIDCRequire {
 		names[i] = r.Name
 	}
+	// The UI's sign-in methods are logged as a list: a field named
+	// "password_login" would break the never-log rule on "password" keys
+	// (obs.IsForbiddenField).
+	methods := []string{string(MethodOIDC)}
+	if !cfg.DisablePasswordLogin {
+		methods = append([]string{string(MethodPassword)}, methods...)
+	}
 	obs.Info(&s.log, obs.EventServerAuthConfig).Str("oidc_issuer", cfg.OIDCIssuer).Str("oidc_client_id", cfg.OIDCClientID).
 		Strs("oidc_require", names).Bool("oidc_allow_any_user", cfg.OIDCAllowAnyUser).
-		Bool("password_login", !cfg.DisablePasswordLogin).Msg("OIDC single sign-on enabled")
+		Strs("ui_login_methods", methods).Msg("OIDC single sign-on enabled")
 	if cfg.OIDCAllowAnyUser {
 		obs.Warn(&s.log, obs.EventServerAuthConfig).Str("setting", "--oidc-allow-any-user").
 			Msg("--oidc-allow-any-user: anyone the identity provider authenticates gets an account")
