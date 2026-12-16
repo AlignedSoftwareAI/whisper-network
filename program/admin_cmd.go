@@ -26,7 +26,8 @@ import (
 type AdminCmd struct {
 	CreateClient  AdminCreateClientCmd  `cmd:"" name:"create-client" help:"Create an API client and print its token"`
 	CreateUser    AdminCreateUserCmd    `cmd:"" name:"create-user" help:"Create a UI user"`
-	ResetPassword AdminResetPasswordCmd `cmd:"" name:"reset-password" help:"Set a user's password"`
+	ResetPassword AdminResetPasswordCmd `cmd:"" name:"reset-password" help:"Set a user's password (not for single sign-on users)"`
+	EnableUser    AdminEnableUserCmd    `cmd:"" name:"enable-user" help:"Re-enable a disabled user"`
 	Grant         AdminGrantCmd         `cmd:"" help:"Grant (or revoke) roles"`
 	ListWorkers   AdminListWorkersCmd   `cmd:"" name:"list-workers" help:"List registered workers"`
 	ApproveWorker AdminApproveWorkerCmd `cmd:"" name:"approve-worker" help:"Approve a worker for queues"`
@@ -39,9 +40,10 @@ type adminData struct {
 
 // adminEnv is an open store plus the audited operations over it.
 type adminEnv struct {
-	st  *store.Store
-	ops *server.Ops
-	out io.Writer
+	st     *store.Store
+	ops    *server.Ops
+	out    io.Writer
+	errOut io.Writer
 }
 
 func (d adminData) open(ctx context.Context, logger zerolog.Logger) (*adminEnv, error) {
@@ -60,7 +62,10 @@ func (d adminData) open(ctx context.Context, logger zerolog.Logger) (*adminEnv, 
 		return nil, err
 	}
 	lg := obs.NewLogger(logger, obs.Mode("admin"))
-	return &adminEnv{st: st, ops: &server.Ops{Store: st, Log: lg, PasswordParams: params}, out: os.Stdout}, nil
+	// Users this creates reach the server's whisper_users gauge at its next
+	// periodic refresh: Ops here has no metrics.
+	return &adminEnv{st: st, ops: &server.Ops{Store: st, Log: lg, PasswordParams: params},
+		out: os.Stdout, errOut: os.Stderr}, nil
 }
 
 // parseGrants parses role=scope flags, e.g. submit=queue:public or admin=*.
@@ -112,6 +117,9 @@ type AdminCreateUserCmd struct {
 	Username string   `required:"" help:"Username"`
 	Password string   `env:"WHISPER_NEW_PASSWORD" help:"Password (random, and must be changed, if unset)"`
 	Grant    []string `help:"role=scope grant, repeatable (e.g. queue_admin=queue:public, submit_url=queue:public)"`
+	// The server's own flag and variable, read so the command can warn
+	// that the password it sets cannot be used in the UI.
+	DisablePasswordLogin bool `name:"disable-password-login" env:"WHISPER_DISABLE_PASSWORD_LOGIN" help:"The server refuses password sign-in (only adds a note; the user is still created)"`
 }
 
 // Run creates the user and prints a generated password.
@@ -134,6 +142,9 @@ func (c *AdminCreateUserCmd) Run(ctx context.Context, logger zerolog.Logger) err
 		_, err = fmt.Fprintf(env.out, "user %s\npassword %s\n", u.Username, u.Password)
 	} else {
 		_, err = fmt.Fprintf(env.out, "user %s\n", u.Username)
+	}
+	if err == nil && c.DisablePasswordLogin {
+		_, err = fmt.Fprintln(env.errOut, "note: password sign-in is turned off on this server")
 	}
 	return err
 }
@@ -161,6 +172,23 @@ func (c *AdminResetPasswordCmd) Run(ctx context.Context, logger zerolog.Logger) 
 		_, err = fmt.Fprintf(env.out, "password %s\n", pw)
 	}
 	return err
+}
+
+// AdminEnableUserCmd re-enables a disabled user.
+type AdminEnableUserCmd struct {
+	adminData
+	Username string `required:"" help:"Username"`
+}
+
+// Run clears the user's disabled mark, audited as user.enable. Enabling an
+// enabled user is not an error.
+func (c *AdminEnableUserCmd) Run(ctx context.Context, logger zerolog.Logger) error {
+	env, err := c.open(ctx, logger)
+	if err != nil {
+		return err
+	}
+	defer env.st.Close()
+	return env.ops.EnableUser(ctx, server.CLIActor(), c.Username)
 }
 
 // AdminGrantCmd grants or revokes roles for a principal.
