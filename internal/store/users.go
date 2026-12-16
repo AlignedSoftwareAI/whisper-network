@@ -120,6 +120,13 @@ func (t *Tx) SetPassword(ctx context.Context, id int64, hash string, mustChange 
 	return mustAffect(res, err, "set password")
 }
 
+// EnableUser clears a user's disabled_at. Enabling an enabled user is a
+// no-op. ErrNotFound if the user does not exist.
+func (t *Tx) EnableUser(ctx context.Context, id int64) error {
+	res, err := t.tx.ExecContext(ctx, `UPDATE users SET disabled_at = NULL WHERE id = ?`, id)
+	return mustAffect(res, err, "enable user")
+}
+
 // DisableUser disables a user and deletes their sessions. Disabling an
 // already-disabled user keeps the original timestamp.
 func (s *Store) DisableUser(ctx context.Context, id int64) error {
