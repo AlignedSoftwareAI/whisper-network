@@ -126,8 +126,13 @@ func (e *env) lastDenied() map[string]any {
 	return ds[len(ds)-1]
 }
 
+// unaudited is assertRefusal's target for a refusal that writes no audit
+// entry (anyone can trigger it without a limiter in front).
+const unaudited = "-"
+
 // assertRefusal checks the observability of a refused OIDC sign-in: the
-// metric (counted n times), the auth.denied log and the audit entry.
+// metric (counted n times), the auth.denied log and the audit entry (none
+// at all with that reason when target is unaudited).
 func assertRefusal(t *testing.T, e *env, outcome string, n int, target string) {
 	t.Helper()
 	assert.Contains(t, e.metricsText(), loginsMetric("oidc", outcome, n))
@@ -136,6 +141,12 @@ func assertRefusal(t *testing.T, e *env, outcome string, n int, target string) {
 	assert.Equal(t, outcome, d[obs.FieldReason])
 	assert.NotEmpty(t, d[obs.FieldRemote])
 	fs := e.loginFailures()
+	if target == unaudited {
+		for _, f := range fs {
+			assert.NotEqual(t, outcome, f["reason"], "no audit entry for %s", outcome)
+		}
+		return
+	}
 	require.NotEmpty(t, fs)
 	assert.Equal(t, outcome, fs[len(fs)-1]["reason"])
 	assert.Equal(t, target, fs[len(fs)-1]["target"])
@@ -271,7 +282,7 @@ func TestOIDCCallbackReplay(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
 	assert.Contains(t, body, ssoExpired)
 	assert.Contains(t, body, ssoButton, "the page offers another try")
-	assertRefusal(t, e, "oidc_state", 1, "")
+	assertRefusal(t, e, "oidc_state", 1, unaudited)
 }
 
 // TestOIDCCallbackStaleTab: two sign-ins started in one browser; the
@@ -287,7 +298,7 @@ func TestOIDCCallbackStaleTab(t *testing.T) {
 	resp, body := b.ssoCallback(code, state)
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
 	assert.Contains(t, body, ssoExpired)
-	assertRefusal(t, e, "oidc_state", 1, "")
+	assertRefusal(t, e, "oidc_state", 1, unaudited)
 }
 
 func TestOIDCCallbackStateRefusals(t *testing.T) {
@@ -326,7 +337,7 @@ func TestOIDCCallbackStateRefusals(t *testing.T) {
 		resp, body := run(b)
 		assert.Equal(t, http.StatusBadRequest, resp.StatusCode, name)
 		assert.Contains(t, body, ssoExpired, name)
-		assertRefusal(t, e, "oidc_state", n, "")
+		assertRefusal(t, e, "oidc_state", n, unaudited)
 		c := respCookie(resp, oidcCookieName)
 		require.NotNil(t, c, name)
 		assert.Negative(t, c.MaxAge, name)
@@ -361,7 +372,7 @@ func TestOIDCCallbackIdPError(t *testing.T) {
 	b.setCookie(oidcCookieName, cookie)
 	resp, _ = b.ssoCallback(code, state)
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
-	assertRefusal(t, e, "oidc_state", 1, "")
+	assertRefusal(t, e, "oidc_state", 1, unaudited)
 }
 
 func TestOIDCExchangeFailures(t *testing.T) {
@@ -722,4 +733,63 @@ func TestOIDCCallbackDirect(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 	assert.Contains(t, rec.Header().Get("Set-Cookie"), oidcCookieName+"=;")
 	assert.Contains(t, rec.Header().Get("Set-Cookie"), "Path=/ui/oidc")
+}
+
+// TestOIDCForgedIdPError: an ?error= redirect without the attempt's cookie
+// is a state refusal, unaudited, and leaves the real attempt usable.
+func TestOIDCForgedIdPError(t *testing.T) {
+	t.Parallel()
+	e, idp := newOIDCEnv(t)
+	idp.SetClaims(samClaims())
+	victim := e.browser()
+	code, state := idp.Authorize(victim.ssoStart("/ui/queues"))
+
+	resp, body := e.browser().get("/ui/oidc/callback?error=access_denied&state=" + url.QueryEscape(state))
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	assert.Contains(t, body, ssoExpired)
+	assert.NotContains(t, body, ssoCancelled)
+	assertRefusal(t, e, "oidc_state", 1, unaudited)
+	assert.Empty(t, e.logs.events(t, obs.EventOIDCIdPError), "not the IdP's error")
+	assert.NotContains(t, e.metricsText(), loginsMetric("oidc", "oidc_idp_error", 1))
+
+	resp, _ = victim.ssoCallback(code, state)
+	require.Equal(t, http.StatusSeeOther, resp.StatusCode)
+	assert.Equal(t, "/ui/queues", resp.Header.Get("Location"))
+}
+
+// TestSignInRefusalAuditBounded: refusals anyone can send without a
+// limiter in front write a bounded number of audit rows.
+func TestSignInRefusalAuditBounded(t *testing.T) {
+	t.Parallel()
+	t.Run("cookieless callbacks", func(t *testing.T) {
+		e, _ := newOIDCEnv(t)
+		b := e.browser()
+		for range loginBurst + 1 {
+			resp, _ := b.get("/ui/oidc/callback?code=x&state=y")
+			require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+			resp, _ = b.get("/ui/oidc/callback?error=access_denied&state=y")
+			require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+		}
+		assert.Empty(t, e.loginFailures())
+		assert.Contains(t, e.metricsText(), loginsMetric("oidc", "oidc_state", 2*(loginBurst+1)))
+		assert.Len(t, e.logs.events(t, obs.EventAuthDenied), 2*(loginBurst+1))
+	})
+	t.Run("password sign-in off", func(t *testing.T) {
+		e, _ := newOIDCEnv(t, func(c *server.Config) { c.DisablePasswordLogin = true })
+		e.user("alice")
+		b := e.browser()
+		_, first := b.submitLogin("alice", "alice-password", "")
+		for i := range loginBurst + 3 {
+			pw := "alice-password"
+			if i%2 == 1 {
+				pw = "wrong-password!!"
+			}
+			resp, body := b.submitLogin("alice", pw, "")
+			require.Equal(t, http.StatusForbidden, resp.StatusCode)
+			require.Equal(t, first, body, "every response identical")
+		}
+		fs := e.loginFailures()
+		assert.Len(t, fs, loginBurst, "audit rows bounded by the limiter's burst")
+		assert.Contains(t, e.metricsText(), loginsMetric("password", "password_login_disabled", loginBurst+4))
+	})
 }

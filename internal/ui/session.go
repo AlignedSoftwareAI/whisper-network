@@ -81,7 +81,8 @@ func (u *UI) renderIfBusy(w http.ResponseWriter, r *http.Request, rc *reqCtx, er
 // (method password, reason the outcome) without the submitted values. When
 // password sign-in is turned off, every attempt gets the same 403 before
 // the rate limiter or any password check, so the answer reveals nothing
-// about the credentials.
+// about the credentials; only its audit entry is rate limited (the per-IP
+// limiter), since anyone can send these.
 func (u *UI) handleLogin(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxFormBytes)
 	next := safeNext(r.PostFormValue("next"))
@@ -90,7 +91,7 @@ func (u *UI) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	if !u.srv.PasswordLoginEnabled() {
 		u.refuse(w, r, refusal{method: loginPassword, outcome: obs.LoginPasswordDisabled, status: http.StatusForbidden,
-			msg: msgPasswordOff, auditAs: username}, view)
+			msg: msgPasswordOff, auditAs: username, noAudit: !u.logins.Allow(u.srv.ClientIP(r))}, view)
 		return
 	}
 	view.Username = username

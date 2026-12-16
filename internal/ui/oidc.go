@@ -75,8 +75,10 @@ type refusal struct {
 	// (an OIDC identity already linked). auditAs is the username given to
 	// Ops.LoginFailed, which names the target only if the user exists.
 	user, auditAs string
-	// noAudit skips the audit entry (rate limiting: writing one per
-	// refused request would let a flood write to the database).
+	// noAudit skips the audit entry, for refusals anyone can trigger
+	// without a limiter in front (rate limiting itself, callbacks without
+	// a valid attempt): an audit row each would let a flood write to the
+	// database.
 	noAudit bool
 	// fields adds event-specific log fields.
 	fields func(*zerolog.Event)
@@ -192,6 +194,16 @@ func (u *UI) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	refuse := func(f refusal) { f.method = loginOIDC; u.refuse(w, r, f, view) }
 
+	// Only a callback that consumed a valid attempt (started through the
+	// rate-limited /ui/oidc/start) is audited: anyone can send the others,
+	// and an audit row each would let them flood the database. They are
+	// still counted and logged. A forged ?error= without a valid attempt
+	// is just such a refusal.
+	if attempt == nil || !u.srv.Now().Before(attempt.ExpiresAt) ||
+		subtle.ConstantTimeCompare([]byte(q.Get("state")), []byte(attempt.State)) != 1 {
+		refuse(refusal{outcome: obs.LoginOIDCState, status: http.StatusBadRequest, msg: msgSSOExpired, noAudit: true})
+		return
+	}
 	if code := q.Get("error"); code != "" {
 		// The IdP's error code and description are its own text, cut short.
 		obs.Warn(&u.log, obs.EventOIDCIdPError).Str(obs.FieldOp, oidc.OpAuthorize).
@@ -199,11 +211,6 @@ func (u *UI) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 			Msg("identity provider returned an error")
 		refuse(refusal{outcome: obs.LoginOIDCIdPError, status: http.StatusBadRequest,
 			msg: "Sign-in was cancelled or refused by " + u.srv.OIDCName() + "."})
-		return
-	}
-	if attempt == nil || !u.srv.Now().Before(attempt.ExpiresAt) ||
-		subtle.ConstantTimeCompare([]byte(q.Get("state")), []byte(attempt.State)) != 1 {
-		refuse(refusal{outcome: obs.LoginOIDCState, status: http.StatusBadRequest, msg: msgSSOExpired})
 		return
 	}
 
