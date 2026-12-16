@@ -138,7 +138,7 @@ func TestLoginWaitsForPasswordSlot(t *testing.T) {
 	status, _ := ErrorStatus(err)
 	assert.Equal(t, http.StatusServiceUnavailable, status)
 	assert.Equal(t, 5, asProblem(err).retryAfter)
-	err = h.srv.ChangePassword(h.ctx, &store.User{ID: 1}, "", "irrelevant-password")
+	err = h.srv.ChangePassword(h.ctx, &store.User{ID: 1}, "unchecked-hash", "irrelevant-password")
 	status, _ = ErrorStatus(err)
 	assert.Equal(t, http.StatusServiceUnavailable, status)
 

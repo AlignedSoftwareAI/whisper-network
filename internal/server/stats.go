@@ -15,6 +15,9 @@ const eligibleWindow = 10 * time.Minute
 
 // refreshStats rebuilds the database-derived metric snapshot.
 func (s *Server) refreshStats(ctx context.Context) {
+	// whisper_users is also refreshed on each change; this pass heals a
+	// skipped or out-of-order refresh and offline admin CLI changes.
+	s.refreshUsers(ctx)
 	st, err := s.st.Stats(ctx, eligibleWindow)
 	if err != nil {
 		if ctx.Err() == nil {

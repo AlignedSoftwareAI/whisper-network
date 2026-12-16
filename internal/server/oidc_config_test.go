@@ -87,6 +87,9 @@ func TestLoginRefusesEmptyHash(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t)
 	ssoUser(t, h, "sam")
+	// auth.VerifyPassword also rejects an empty hash, so this documents the
+	// behaviour rather than proving Login's explicit empty-hash branch
+	// (which exists for defence in depth and equal timing).
 	for _, pw := range []string{"", "anything"} {
 		u, err := h.srv.Login(h.ctx, "sam", pw)
 		assert.ErrorIs(t, err, ErrBadCredentials, "password %q", pw)
@@ -161,6 +164,10 @@ func TestStartupWarnings(t *testing.T) {
 	srv, logs, _ := newServerOn(t, h, func(c *Config) { oidcOn(c); c.OIDCRequire = nil; c.OIDCAllowAnyUser = true })
 	require.NotNil(t, srv.OIDC())
 	assert.True(t, anyContains(warnings(t, logs), "--oidc-allow-any-user"), string(logs.Bytes()))
+	cfgEv := logs.events(t, obs.EventServerAuthConfig)
+	require.Len(t, cfgEv, 2, "config line and the allow-any-user warning")
+	assert.Equal(t, "info", cfgEv[0]["level"])
+	assert.Equal(t, "warn", cfgEv[1]["level"])
 	assert.True(t, srv.PasswordLoginEnabled())
 
 	srv, logs, _ = newServerOn(t, h, func(c *Config) { oidcOn(c); c.DisablePasswordLogin = true })
@@ -256,7 +263,7 @@ func TestStartSessionLogsLogin(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t)
 	sam := ssoUser(t, h, "sam")
-	_, err := h.srv.StartSession(httptest.NewRecorder(), httptest.NewRequest("POST", "/ui/login", nil), sam, "oidc")
+	_, err := h.srv.StartSession(httptest.NewRecorder(), httptest.NewRequest("POST", "/ui/login", nil), sam, LoginInfo{Method: MethodOIDC, NewUser: true})
 	require.NoError(t, err)
 	ev := h.logs.events(t, obs.EventAuthLogin)
 	require.Len(t, ev, 1)
@@ -264,6 +271,65 @@ func TestStartSessionLogsLogin(t *testing.T) {
 	assert.Equal(t, "oidc", ev[0][obs.FieldMethod])
 	assert.Equal(t, "sam", ev[0][obs.FieldUser])
 	assert.NotEmpty(t, ev[0][obs.FieldRemote])
+	assert.Equal(t, true, ev[0][obs.FieldNewUser])
+
+	_, err = h.srv.StartSession(httptest.NewRecorder(), httptest.NewRequest("POST", "/ui/login", nil), sam,
+		LoginInfo{Method: MethodOIDC})
+	require.NoError(t, err)
+	_, err = h.srv.StartSession(httptest.NewRecorder(), httptest.NewRequest("POST", "/ui/login", nil),
+		adminUser(t, h), LoginInfo{Method: MethodPassword})
+	require.NoError(t, err)
+	ev = h.logs.events(t, obs.EventAuthLogin)
+	require.Len(t, ev, 3)
+	assert.Equal(t, false, ev[1][obs.FieldNewUser])
+	assert.Equal(t, "password", ev[2][obs.FieldMethod])
+	assert.NotContains(t, ev[2], obs.FieldNewUser, "new_user is for OIDC sign-ins only")
+}
+
+func adminUser(t *testing.T, h *harness) *store.User {
+	t.Helper()
+	u, err := h.st.UserByUsername(h.ctx, "admin")
+	require.NoError(t, err)
+	return u
+}
+
+// TestStartSessionRefusesPasswordWhenDisabled: the password-login gate is
+// enforced server-side, before any session or audit write.
+func TestStartSessionRefusesPasswordWhenDisabled(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	idp := oidctest.New(t)
+	srv, logs, _ := newServerOn(t, h, func(c *Config) {
+		c.PublicURL, c.OIDCIssuer, c.OIDCClientID, c.OIDCAllowAnyUser = "https://wn.example", idp.URL(), "wn", true
+		c.DisablePasswordLogin = true
+	})
+	mark := h.auditMark()
+	rec := httptest.NewRecorder()
+	sess, err := srv.StartSession(rec, httptest.NewRequest("POST", "/ui/login", nil), adminUser(t, h),
+		LoginInfo{Method: MethodPassword})
+	assert.ErrorIs(t, err, ErrPasswordLoginDisabled)
+	assert.Nil(t, sess)
+	status, _ := ErrorStatus(err)
+	assert.Equal(t, 403, status)
+	assert.Equal(t, mark, h.auditMark(), "no audit entry")
+	assert.Empty(t, rec.Result().Cookies(), "no session cookie")
+	assert.Empty(t, logs.events(t, obs.EventAuthLogin))
+
+	sam := ssoUser(t, h, "sam")
+	_, err = srv.StartSession(httptest.NewRecorder(), httptest.NewRequest("POST", "/ui/login", nil), sam,
+		LoginInfo{Method: MethodOIDC})
+	require.NoError(t, err, "SSO sign-in still works")
+}
+
+// TestUsersGaugeSelfHeals: the periodic stats refresh picks up changes made
+// outside the server's Ops (e.g. the offline admin command).
+func TestUsersGaugeSelfHeals(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	ssoUser(t, h, "sam") // straight to the store: no refresh
+	assert.Contains(t, h.metricsText(), `whisper_users{method="oidc",state="active"} 0`)
+	h.srv.refreshStats(h.ctx)
+	assert.Contains(t, h.metricsText(), `whisper_users{method="oidc",state="active"} 1`)
 }
 
 func TestChangePasswordRefusesUnverified(t *testing.T) {

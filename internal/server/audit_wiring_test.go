@@ -147,7 +147,7 @@ func TestAuditWiredRequestPaths(t *testing.T) {
 	r := httptest.NewRequest("POST", "/ui/login", nil)
 	r.RemoteAddr = "192.0.2.7:1234"
 	es = h.auditStep([]string{"auth.login user:admin user:admin"}, func() {
-		_, err := h.srv.StartSession(rec, r, adminUser, "password")
+		_, err := h.srv.StartSession(rec, r, adminUser, LoginInfo{Method: MethodPassword})
 		require.NoError(t, err)
 	})
 	assert.JSONEq(t, `{"ip":"192.0.2.7","method":"password"}`, es[0].Detail)
@@ -156,7 +156,7 @@ func TestAuditWiredRequestPaths(t *testing.T) {
 	r.AddCookie(first)
 	rec = httptest.NewRecorder()
 	h.auditStep([]string{"auth.login user:admin user:admin"}, func() {
-		_, err := h.srv.StartSession(rec, r, adminUser, "password")
+		_, err := h.srv.StartSession(rec, r, adminUser, LoginInfo{Method: MethodPassword})
 		require.NoError(t, err)
 	})
 	r = httptest.NewRequest("GET", "/ui/", nil)
@@ -198,7 +198,7 @@ func TestAuditReaper(t *testing.T) {
 	h.expect("POST", "/admin/workers/"+rejectedID+"/reject", h.admin, nil, http.StatusNoContent, nil)
 	u, err := h.srv.Login(h.ctx, "admin", "admin-password")
 	require.NoError(t, err)
-	_, err = h.srv.StartSession(httptest.NewRecorder(), httptest.NewRequest("POST", "/ui/login", nil), u, "password")
+	_, err = h.srv.StartSession(httptest.NewRecorder(), httptest.NewRequest("POST", "/ui/login", nil), u, LoginInfo{Method: MethodPassword})
 	require.NoError(t, err)
 
 	h.clk.Advance(h.srv.cfg.AudioRetention + time.Second)

@@ -63,7 +63,7 @@ func TestUISeamHelpers(t *testing.T) {
 	carol, err := h.srv.Login(h.ctx, "carol", "carol-password")
 	require.NoError(t, err)
 	rec := httptest.NewRecorder()
-	_, err = h.srv.StartSession(rec, httptest.NewRequest("POST", "/ui/login", nil), carol, "password")
+	_, err = h.srv.StartSession(rec, httptest.NewRequest("POST", "/ui/login", nil), carol, LoginInfo{Method: MethodPassword})
 	require.NoError(t, err)
 	require.NoError(t, h.srv.Ops().DisableUser(h.ctx, p.Actor(), "carol"))
 	_, err = h.srv.Login(h.ctx, "carol", "carol-password")

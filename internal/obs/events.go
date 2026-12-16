@@ -41,6 +41,9 @@ const (
 	// EventOIDCIdPError is the IdP returning an error on the redirect,
 	// token or userinfo call.
 	EventOIDCIdPError Event = "oidc.idp_error"
+	// EventServerAuthConfig is the UI sign-in configuration at server start
+	// (info) and its warnings (warn).
+	EventServerAuthConfig Event = "server.auth_config"
 )
 
 // Event field names. They are flat (no nesting) and identical on server and

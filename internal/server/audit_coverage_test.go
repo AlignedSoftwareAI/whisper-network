@@ -114,7 +114,7 @@ func TestAuditCoverage(t *testing.T) {
 	// Sign-in events (called from the UI seam).
 	login := step("auth.login", "user:alice", "user:alice", func() {
 		require.NoError(t, ops.CreateSession(h.ctx, u, store.Session{ID: "sid-1", UserID: u.ID, CSRF: "csrf-1",
-			ExpiresAt: h.clk.Now().Add(time.Hour)}, "", "192.0.2.1", "password"))
+			ExpiresAt: h.clk.Now().Add(time.Hour)}, "", "192.0.2.1", MethodPassword))
 	})
 	var loginDetail map[string]any
 	require.NoError(t, json.Unmarshal([]byte(login.Detail), &loginDetail))
@@ -128,7 +128,7 @@ func TestAuditCoverage(t *testing.T) {
 	})
 	secrets = append(secrets, "hunter2-typed-as-name")
 	require.NoError(t, ops.CreateSession(h.ctx, u, store.Session{ID: "sid-2", UserID: u.ID, CSRF: "csrf-2",
-		ExpiresAt: h.clk.Now().Add(time.Minute)}, "", "", "password"))
+		ExpiresAt: h.clk.Now().Add(time.Minute)}, "", "", MethodPassword))
 	h.clk.Advance(2 * time.Minute)
 	step("session.expire", store.SystemActor, "", func() {
 		n, err := ops.DeleteExpiredSessions(h.ctx)

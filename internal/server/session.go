@@ -40,8 +40,9 @@ const (
 var ErrBadCredentials = errors.New("invalid username or password")
 
 // ErrPasswordLoginDisabled means password sign-in to the UI is turned off
-// (Config.DisablePasswordLogin). Server.Login does not return it; the UI
-// checks PasswordLoginEnabled before calling Login.
+// (Config.DisablePasswordLogin). StartSession returns it for a password
+// sign-in; Server.Login does not, so the UI checks PasswordLoginEnabled
+// before calling Login.
 var ErrPasswordLoginDisabled = errors.New("password sign-in is disabled")
 
 // OIDC returns the single sign-on provider, or nil when OIDC is not
@@ -109,15 +110,37 @@ func (s *Server) Login(ctx context.Context, username, password string) (*store.U
 	return u, nil
 }
 
+// LoginMethod is how a user signed in to the UI.
+type LoginMethod string
+
+// The sign-in methods.
+const (
+	MethodPassword LoginMethod = "password"
+	MethodOIDC     LoginMethod = "oidc"
+)
+
+// LoginInfo describes a sign-in for StartSession. NewUser says an OIDC
+// sign-in created the account (logged for MethodOIDC only).
+type LoginInfo struct {
+	Method  LoginMethod
+	NewUser bool
+}
+
 // StartSession creates a session for user and sets its cookie, audited as
-// auth.login and logged as the auth.login event. method is how the user
-// signed in: "password" or "oidc". user must be as returned by Login (or
-// updated by ChangePassword), or the SSO user just resolved: if its
-// password hash is no longer current, or the user was disabled meanwhile,
-// no session is created and the error is ErrBadCredentials. Any session the request already carried is deleted in the
+// auth.login and logged as the auth.login event with the sign-in method.
+// A password sign-in while Config.DisablePasswordLogin is set is refused
+// with ErrPasswordLoginDisabled before anything is written.
+//
+// user must be as returned by Login (or updated by ChangePassword), or the
+// SSO user just resolved: if its password hash is no longer current, or
+// the user was disabled meanwhile, no session is created and the error is
+// ErrBadCredentials. Any session the request already carried is deleted in the
 // same transaction (rotation on login defeats session fixation). The
 // returned session's CSRF field is the token to embed in forms.
-func (s *Server) StartSession(w http.ResponseWriter, r *http.Request, user *store.User, method string) (*store.Session, error) {
+func (s *Server) StartSession(w http.ResponseWriter, r *http.Request, user *store.User, info LoginInfo) (*store.Session, error) {
+	if info.Method == MethodPassword && s.cfg.DisablePasswordLogin {
+		return nil, ErrPasswordLoginDisabled
+	}
 	ctx := r.Context()
 	oldID := ""
 	if c, err := r.Cookie(SessionCookieName); err == nil {
@@ -136,14 +159,18 @@ func (s *Server) StartSession(w http.ResponseWriter, r *http.Request, user *stor
 	sess := store.Session{ID: auth.HashToken(cookie), UserID: user.ID, CSRF: csrf,
 		ExpiresAt: s.now().Add(s.cfg.SessionTTL)}
 	remote := s.clientIP(r)
-	if err := s.ops.CreateSession(ctx, user, sess, oldID, remote, method); err != nil {
+	if err := s.ops.CreateSession(ctx, user, sess, oldID, remote, info.Method); err != nil {
 		if errors.Is(err, store.ErrCredentialsChanged) {
 			return nil, ErrBadCredentials // reset or disabled since Login verified it
 		}
 		return nil, err
 	}
-	obs.Info(&s.log, obs.EventAuthLogin).Str(obs.FieldMethod, method).Str(obs.FieldUser, user.Username).
-		Str(obs.FieldRemote, remote).Msg("UI session started")
+	ev := obs.Info(&s.log, obs.EventAuthLogin).Str(obs.FieldMethod, string(info.Method)).
+		Str(obs.FieldUser, user.Username).Str(obs.FieldRemote, remote)
+	if info.Method == MethodOIDC {
+		ev = ev.Bool(obs.FieldNewUser, info.NewUser)
+	}
+	ev.Msg("UI session started")
 	http.SetCookie(w, &http.Cookie{
 		Name: SessionCookieName, Value: cookie, Path: "/", Expires: sess.ExpiresAt,
 		HttpOnly: true, Secure: s.cfg.CookieSecure, SameSite: http.SameSiteLaxMode,

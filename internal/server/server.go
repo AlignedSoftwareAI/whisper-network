@@ -570,20 +570,20 @@ func (s *Server) startOIDC() {
 	for i, r := range cfg.OIDCRequire {
 		names[i] = r.Name
 	}
-	s.log.Info().Str("oidc_issuer", cfg.OIDCIssuer).Str("oidc_client_id", cfg.OIDCClientID).
+	obs.Info(&s.log, obs.EventServerAuthConfig).Str("oidc_issuer", cfg.OIDCIssuer).Str("oidc_client_id", cfg.OIDCClientID).
 		Strs("oidc_require", names).Bool("oidc_allow_any_user", cfg.OIDCAllowAnyUser).
 		Bool("password_login", !cfg.DisablePasswordLogin).Msg("OIDC single sign-on enabled")
 	if cfg.OIDCAllowAnyUser {
-		s.log.Warn().Str("setting", "--oidc-allow-any-user").
+		obs.Warn(&s.log, obs.EventServerAuthConfig).Str("setting", "--oidc-allow-any-user").
 			Msg("--oidc-allow-any-user: anyone the identity provider authenticates gets an account")
 	}
 	if cfg.DisablePasswordLogin {
 		ok, err := s.st.HasSSOAdmin(s.bg)
 		switch {
 		case err != nil:
-			s.log.Error().Err(err).Msg("checking for an SSO-linked admin")
+			obs.Error(&s.log, obs.EventServerAuthConfig).Err(err).Msg("checking for an SSO-linked admin")
 		case !ok:
-			s.log.Warn().Str("setting", "--disable-password-login").
+			obs.Warn(&s.log, obs.EventServerAuthConfig).Str("setting", "--disable-password-login").
 				Msg("--disable-password-login is set and no SSO-linked user holds admin; " +
 					"grant one with the admin command after their first sign-in")
 		}
