@@ -58,6 +58,20 @@ type Ops struct {
 	// UsersChanged, if set, is called after a change that creates, disables
 	// or enables a user (the server refreshes whisper_users).
 	UsersChanged func(ctx context.Context)
+	// OIDCUserCreated, if set, is called after a first single sign-on
+	// creates an account (the server counts
+	// whisper_oidc_users_created_total).
+	OIDCUserCreated func()
+	// Now, if set, is the clock for timestamps Ops passes to the store;
+	// nil means time.Now.
+	Now func() time.Time
+}
+
+func (o *Ops) now() time.Time {
+	if o.Now != nil {
+		return o.Now()
+	}
+	return time.Now()
 }
 
 func (o *Ops) usersChanged(ctx context.Context) {
