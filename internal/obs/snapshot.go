@@ -135,6 +135,18 @@ func (m *Metrics) writeSnapshot(w io.Writer) {
 	if n := m.invalidPolicies.Load(); n != nil {
 		metrics.WriteGaugeFloat64(w, "whisper_fetch_invalid_policies", float64(*n))
 	}
+	if r := m.oidcReady.Load(); r != nil {
+		v := 0.0
+		if *r {
+			v = 1
+		}
+		metrics.WriteGaugeFloat64(w, "whisper_oidc_provider_ready", v)
+	}
+	if u := m.users.Load(); u != nil {
+		for _, k := range userSeries {
+			metrics.WriteGaugeFloat64(w, series("whisper_users", "method", k[0], "state", k[1]), float64((*u)[k]))
+		}
+	}
 	s := m.snap.Load()
 	if s == nil {
 		return

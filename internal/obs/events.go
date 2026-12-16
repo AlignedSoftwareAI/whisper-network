@@ -33,6 +33,14 @@ const (
 	EventFetchDone        Event = "fetch.done"
 	EventFetchRateLimited Event = "fetch.rate_limited"
 	EventFetchCooldown    Event = "fetch.cooldown"
+	// EventAuthLogin is a UI session starting (password or single sign-on).
+	EventAuthLogin Event = "auth.login"
+	// EventOIDCProvider is an OIDC discovery attempt: warn per failure,
+	// error once failures pass five minutes, info on success.
+	EventOIDCProvider Event = "oidc.provider"
+	// EventOIDCIdPError is the IdP returning an error on the redirect,
+	// token or userinfo call.
+	EventOIDCIdPError Event = "oidc.idp_error"
 )
 
 // Event field names. They are flat (no nesting) and identical on server and
@@ -112,4 +120,11 @@ const (
 	FieldProxyPort     = "proxy_port"
 	// FieldRefetch says a retry also re-runs a URL job's fetch.
 	FieldRefetch = "refetch"
+	// FieldNewUser says an OIDC sign-in created the account.
+	FieldNewUser = "new_user"
+	// FieldIssuer is the configured OIDC issuer URL.
+	FieldIssuer = "issuer"
+	// FieldOp is the IdP operation (discovery, exchange, userinfo,
+	// authorize).
+	FieldOp = "op"
 )
