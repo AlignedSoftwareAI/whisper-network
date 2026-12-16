@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/VictoriaMetrics/metrics"
+	gooidc "github.com/coreos/go-oidc/v3/oidc"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -96,7 +97,7 @@ func ready(t *testing.T, f *oidctest.Fake) *harness {
 	return h
 }
 
-type flowSecrets struct{ state, nonce, verifier, code string }
+type flowSecrets struct{ state, nonce, verifier, code, idToken, accessToken string }
 
 // login runs start → IdP → callback and returns the exchange result.
 func (h *harness) login(t *testing.T, mutate func(*flowSecrets)) (*Identity, error, flowSecrets) {
@@ -111,6 +112,7 @@ func (h *harness) login(t *testing.T, mutate func(*flowSecrets)) (*Identity, err
 		mutate(&s)
 	}
 	id, err := h.p.Exchange(context.Background(), s.code, s.verifier, s.nonce)
+	s.idToken, s.accessToken = h.fake.LastTokens()
 	return id, err, s
 }
 
@@ -131,7 +133,8 @@ func scrape(t *testing.T, m *obs.Metrics) string {
 // assertNoSecrets checks that none of the flow's secrets reached the logs.
 func assertNoSecrets(t *testing.T, logs string, s flowSecrets, extra ...string) {
 	t.Helper()
-	for _, v := range append([]string{s.state, s.nonce, s.verifier, s.code, "s3cret-client-secret", oidctest.DefaultSubject}, extra...) {
+	for _, v := range append([]string{s.state, s.nonce, s.verifier, s.code, "s3cret-client-secret",
+		oidctest.DefaultSubject, s.idToken, s.accessToken}, extra...) {
 		if v != "" {
 			assert.NotContains(t, logs, v)
 		}
@@ -161,6 +164,8 @@ func TestExchangeHappyPath(t *testing.T) {
 	assert.Contains(t, out, `whisper_oidc_idp_seconds_count{op="exchange"} 1`)
 	assert.Contains(t, out, `whisper_oidc_idp_seconds_count{op="userinfo"} 1`)
 	assert.NotContains(t, out, "whisper_oidc_idp_errors_total")
+	require.NotEmpty(t, s.idToken)
+	require.NotEmpty(t, s.accessToken)
 	assertNoSecrets(t, h.logs.String(), s, "dewey@example.com", "Dewey S")
 }
 
@@ -181,7 +186,7 @@ func TestExchangeRejects(t *testing.T) {
 			kind: obs.LoginOIDCExchange, idpErr: `whisper_oidc_idp_errors_total{op="exchange",kind="http_status"} 1`, idpLogs: true,
 		},
 		{
-			name: "replayed code", flow: func(s *flowSecrets) { s.code = "not-a-code-the-idp-issued" },
+			name: "unknown code", flow: func(s *flowSecrets) { s.code = "not-a-code-the-idp-issued" },
 			kind: obs.LoginOIDCExchange, idpErr: `whisper_oidc_idp_errors_total{op="exchange",kind="http_status"} 1`, idpLogs: true,
 		},
 	}
@@ -356,4 +361,110 @@ func TestIdPErrorText(t *testing.T) {
 	got := IdPErrorText("invalid_grant", long)
 	assert.True(t, strings.HasPrefix(got, "invalid_grant: "))
 	assert.Equal(t, 200, len([]rune(strings.TrimPrefix(got, "invalid_grant: "))))
+	longCode := strings.Repeat("c", 100)
+	assert.Equal(t, strings.Repeat("c", 64), IdPErrorText(longCode, ""))
+	got = IdPErrorText(longCode, long)
+	assert.Equal(t, strings.Repeat("c", 64)+": "+strings.Repeat("é", 200), got)
+}
+
+func TestErrorTextHoldsNoClaimValues(t *testing.T) {
+	f := oidctest.New(t)
+	f.SetAudience("audience-value-xyzzy")
+	h := ready(t, f)
+	_, err, _ := h.login(t, nil)
+	var oe *Error
+	require.ErrorAs(t, err, &oe)
+	assert.NotContains(t, err.Error(), "audience-value-xyzzy")
+	assert.NotContains(t, err.Error(), f.URL())
+	assert.Equal(t, "oidc verify: oidc_token: id token verification failed", err.Error())
+	// The underlying go-oidc error stays reachable for debugging.
+	require.NotNil(t, errors.Unwrap(err))
+	assert.Contains(t, errors.Unwrap(err).Error(), "audience")
+
+	f2 := oidctest.New(t)
+	f2.SetExpiry(-time.Minute)
+	h2 := ready(t, f2)
+	_, err, _ = h2.login(t, nil)
+	assert.Equal(t, "oidc verify: oidc_token: id token expired", err.Error())
+	var exp *gooidc.TokenExpiredError
+	assert.ErrorAs(t, err, &exp)
+
+	f3 := oidctest.New(t)
+	f3.SetNonceOverride("other-nonce")
+	h3 := ready(t, f3)
+	_, err, _ = h3.login(t, nil)
+	assert.Equal(t, "oidc verify: oidc_token: nonce mismatch", err.Error())
+}
+
+func TestExchangeReplayedCode(t *testing.T) {
+	h := ready(t, oidctest.New(t))
+	_, err, first := h.login(t, nil)
+	require.NoError(t, err)
+	_, err = h.p.Exchange(context.Background(), first.code, first.verifier, first.nonce)
+	var oe *Error
+	require.ErrorAs(t, err, &oe)
+	assert.Equal(t, obs.LoginOIDCExchange, oe.Kind)
+	assert.Equal(t, OpExchange, oe.Op)
+	assertNoSecrets(t, h.logs.String(), first)
+}
+
+func TestExchangeWithoutUserinfoEndpoint(t *testing.T) {
+	f := oidctest.New(t)
+	f.SetUserinfoAdvertised(false)
+	f.SetClaims(map[string]any{"email": "t@example.com", "email_verified": true, "preferred_username": "tok"})
+	f.SetUserinfo(map[string]any{"groups": []string{"x"}})
+	h := ready(t, f)
+	id, err, _ := h.login(t, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "t@example.com", id.Email)
+	assert.True(t, id.EmailVerified)
+	assert.Equal(t, "tok", id.PreferredUsername)
+	assert.NotContains(t, id.Claims, "groups")
+	assert.NotContains(t, scrape(t, h.m), `op="userinfo"`)
+}
+
+func TestExchangeUserinfoSubjectMismatch(t *testing.T) {
+	f := oidctest.New(t)
+	f.SetUserinfoSubject("someone-else-entirely")
+	h := ready(t, f)
+	id, err, s := h.login(t, nil)
+	assert.Nil(t, id)
+	var oe *Error
+	require.ErrorAs(t, err, &oe)
+	assert.Equal(t, obs.LoginOIDCToken, oe.Kind)
+	assert.Equal(t, OpUserinfo, oe.Op)
+	assert.NotContains(t, err.Error(), "someone-else-entirely")
+	assert.Contains(t, scrape(t, h.m), `whisper_oidc_idp_errors_total{op="userinfo",kind="invalid_response"} 1`)
+	assertNoSecrets(t, h.logs.String(), s, "someone-else-entirely")
+}
+
+// A failed userinfo call refuses the sign-in as an IdP failure
+// (oidc_exchange): the claim gate may need userinfo claims.
+func TestExchangeUserinfoHTTPFailure(t *testing.T) {
+	f := oidctest.New(t)
+	f.FailUserinfo(http.StatusInternalServerError)
+	h := ready(t, f)
+	id, err, s := h.login(t, nil)
+	assert.Nil(t, id)
+	var oe *Error
+	require.ErrorAs(t, err, &oe)
+	assert.Equal(t, obs.LoginOIDCExchange, oe.Kind)
+	assert.Equal(t, OpUserinfo, oe.Op)
+	assert.Contains(t, scrape(t, h.m), `whisper_oidc_idp_errors_total{op="userinfo",kind="http_status"} 1`)
+	logs := h.logs.String()
+	assert.Contains(t, logs, `"event":"oidc.idp_error"`)
+	assert.Contains(t, logs, `"op":"userinfo"`)
+	assert.Contains(t, logs, `"status":500`)
+	assert.NotContains(t, logs, "userinfo failure", "IdP response body is not logged")
+	assertNoSecrets(t, logs, s)
+}
+
+func TestAuthURLRequiresParams(t *testing.T) {
+	h := ready(t, oidctest.New(t))
+	for _, args := range [][3]string{{"", "n", "v"}, {"s", "", "v"}, {"s", "n", ""}} {
+		u, err := h.p.AuthURL(args[0], args[1], args[2])
+		assert.ErrorIs(t, err, ErrMissingParam, "%q", args)
+		assert.Empty(t, u)
+	}
+	assert.Equal(t, "authorize", OpAuthorize)
 }

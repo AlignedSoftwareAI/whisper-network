@@ -42,6 +42,11 @@ type Fake struct {
 	nonceOverride string
 	audience      string
 	expiry        time.Duration
+	noUserinfo    bool   // userinfo_endpoint not advertised
+	userinfoSub   string // overrides userinfo's sub when non-empty
+	userinfoFail  int    // userinfo HTTP status when non-zero
+	lastIDToken   string
+	lastAccess    string
 	codes         map[string]authRequest
 	tokens        map[string]string // access token -> sub
 }
@@ -92,6 +97,38 @@ func (f *Fake) SetUserinfo(c map[string]any) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.userinfo = maps.Clone(c)
+}
+
+// SetUserinfoAdvertised controls whether discovery advertises the userinfo
+// endpoint (default true). Set it before the Provider discovers.
+func (f *Fake) SetUserinfoAdvertised(on bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.noUserinfo = !on
+}
+
+// SetUserinfoSubject makes userinfo return sub instead of the ID token's;
+// "" restores the real one.
+func (f *Fake) SetUserinfoSubject(sub string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.userinfoSub = sub
+}
+
+// FailUserinfo makes userinfo answer with HTTP status (for example 500);
+// 0 restores normal answers.
+func (f *Fake) FailUserinfo(status int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.userinfoFail = status
+}
+
+// LastTokens returns the ID token and access token most recently issued,
+// so tests can assert they never reach logs.
+func (f *Fake) LastTokens() (idToken, accessToken string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lastIDToken, f.lastAccess
 }
 
 // FailDiscovery makes the discovery document return 503 while fail is true.
@@ -166,13 +203,13 @@ func (f *Fake) Authorize(authURL string) (code, state string) {
 
 func (f *Fake) discovery(w http.ResponseWriter, _ *http.Request) {
 	f.mu.Lock()
-	fail := f.failDiscovery
+	fail, noUserinfo := f.failDiscovery, f.noUserinfo
 	f.mu.Unlock()
 	if fail {
 		http.Error(w, "unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	doc := map[string]any{
 		"issuer":                                f.srv.URL,
 		"authorization_endpoint":                f.srv.URL + "/authorize",
 		"token_endpoint":                        f.srv.URL + "/token",
@@ -182,7 +219,11 @@ func (f *Fake) discovery(w http.ResponseWriter, _ *http.Request) {
 		"subject_types_supported":               []string{"public"},
 		"id_token_signing_alg_values_supported": []string{"RS256"},
 		"code_challenge_methods_supported":      []string{"S256"},
-	})
+	}
+	if noUserinfo {
+		delete(doc, "userinfo_endpoint")
+	}
+	writeJSON(w, http.StatusOK, doc)
 }
 
 func (f *Fake) jwks(w http.ResponseWriter, _ *http.Request) {
@@ -254,6 +295,9 @@ func (f *Fake) token(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	f.mu.Lock()
+	f.lastIDToken, f.lastAccess = idToken, access
+	f.mu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"access_token": access,
 		"token_type":   "Bearer",
@@ -267,7 +311,12 @@ func (f *Fake) userinfoHandler(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	sub, found := f.tokens[tok]
 	out := maps.Clone(f.userinfo)
+	subOverride, fail := f.userinfoSub, f.userinfoFail
 	f.mu.Unlock()
+	if fail != 0 {
+		http.Error(w, "userinfo failure", fail)
+		return
+	}
 	if !ok || !found {
 		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
 		http.Error(w, "invalid token", http.StatusUnauthorized)
@@ -277,6 +326,9 @@ func (f *Fake) userinfoHandler(w http.ResponseWriter, r *http.Request) {
 		out = map[string]any{}
 	}
 	out["sub"] = sub
+	if subOverride != "" {
+		out["sub"] = subOverride
+	}
 	writeJSON(w, http.StatusOK, out)
 }
 

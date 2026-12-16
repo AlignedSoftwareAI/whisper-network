@@ -23,12 +23,15 @@ import (
 	"github.com/deweysasser/whisper-network/internal/obs"
 )
 
-// Operations: the op label of the IdP metrics and the op field of
-// oidc.idp_error. OpVerify is used only in Error.Op.
+// Operations. Discovery, exchange and userinfo are the op label of the IdP
+// metrics; the op field of oidc.idp_error is one of discovery, exchange,
+// userinfo or authorize (the IdP's ?error= on the redirect back, logged by
+// the UI). OpVerify is used only in Error.Op.
 const (
 	OpDiscovery = "discovery"
 	OpExchange  = "exchange"
 	OpUserinfo  = "userinfo"
+	OpAuthorize = "authorize"
 	OpVerify    = "verify"
 )
 
@@ -46,8 +49,15 @@ const clientTimeout = 10 * time.Second
 // maxErrorText is the longest IdP error text that is logged.
 const maxErrorText = 200
 
+// maxErrorCode is the longest IdP error code that is logged.
+const maxErrorCode = 64
+
 // ErrUnavailable means discovery has not yet succeeded.
 var ErrUnavailable = errors.New("oidc: identity provider not yet available")
+
+// ErrMissingParam means AuthURL was called with an empty state, nonce or
+// verifier.
+var ErrMissingParam = errors.New("oidc: state, nonce and verifier are required")
 
 // Config configures a Provider.
 type Config struct {
@@ -74,14 +84,25 @@ type Identity struct {
 
 // Error is a failed Exchange. Kind is obs.LoginOIDCExchange (the token or
 // userinfo call failed) or obs.LoginOIDCToken (the response or ID token was
-// unacceptable). Its text holds no tokens, codes or claim values.
+// unacceptable). Its text is a fixed description of the failure (or the
+// IdP's error code and description) and holds no tokens, codes or claim
+// values, so it is safe to log; Err, reachable with errors.As and
+// errors.Is, may embed claim values and must not be logged.
 type Error struct {
 	Kind string
 	Op   string
 	Err  error
+	// msg is the loggable text; empty means Err's text is itself safe.
+	msg string
 }
 
-func (e *Error) Error() string { return "oidc " + e.Op + ": " + e.Kind + ": " + e.Err.Error() }
+func (e *Error) Error() string {
+	m := e.msg
+	if m == "" && e.Err != nil {
+		m = e.Err.Error()
+	}
+	return "oidc " + e.Op + ": " + e.Kind + ": " + m
+}
 
 func (e *Error) Unwrap() error { return e.Err }
 
@@ -267,8 +288,12 @@ func (p *Provider) Ready() bool { return p.state.Load() != nil }
 
 // AuthURL returns the IdP authorization URL for one sign-in attempt, with
 // the S256 PKCE challenge of verifier and the nonce. It returns
-// ErrUnavailable before discovery succeeds.
+// ErrMissingParam if any argument is empty, and ErrUnavailable before
+// discovery succeeds.
 func (p *Provider) AuthURL(state, nonce, verifier string) (string, error) {
+	if state == "" || nonce == "" || verifier == "" {
+		return "", ErrMissingParam
+	}
 	d := p.state.Load()
 	if d == nil {
 		return "", ErrUnavailable
@@ -301,14 +326,19 @@ func (p *Provider) Exchange(ctx context.Context, code, verifier, nonce string) (
 
 	idt, err := d.verifier.Verify(gooidc.ClientContext(ctx, p.client), rawID)
 	if err != nil {
-		return nil, &Error{Kind: obs.LoginOIDCToken, Op: OpVerify, Err: err}
+		msg := "id token verification failed"
+		var exp *gooidc.TokenExpiredError
+		if errors.As(err, &exp) {
+			msg = "id token expired"
+		}
+		return nil, &Error{Kind: obs.LoginOIDCToken, Op: OpVerify, Err: err, msg: msg}
 	}
 	if nonce == "" || subtle.ConstantTimeCompare([]byte(idt.Nonce), []byte(nonce)) != 1 {
 		return nil, &Error{Kind: obs.LoginOIDCToken, Op: OpVerify, Err: errors.New("nonce mismatch")}
 	}
 	claims := map[string]any{}
 	if err := idt.Claims(&claims); err != nil {
-		return nil, &Error{Kind: obs.LoginOIDCToken, Op: OpVerify, Err: fmt.Errorf("decode claims: %w", err)}
+		return nil, &Error{Kind: obs.LoginOIDCToken, Op: OpVerify, Err: fmt.Errorf("decode claims: %w", err), msg: "id token claims do not decode"}
 	}
 
 	if d.provider.UserInfoEndpoint() != "" {
@@ -342,7 +372,11 @@ func (p *Provider) Exchange(ctx context.Context, code, verifier, nonce string) (
 	}, nil
 }
 
-// userinfo fetches userinfo claims and checks they are for subject.
+// userinfo fetches userinfo claims and checks they are for subject. A
+// failed call (network, HTTP status, undecodable claims) is an IdP failure,
+// Kind obs.LoginOIDCExchange, and refuses the sign-in: the required-claim
+// gate may depend on userinfo claims. A subject mismatch is Kind
+// obs.LoginOIDCToken.
 func (p *Provider) userinfo(ctx context.Context, prov *gooidc.Provider, tok *oauth2.Token, subject string) (map[string]any, error) {
 	var status int
 	start := time.Now()
@@ -354,7 +388,7 @@ func (p *Provider) userinfo(ctx context.Context, prov *gooidc.Provider, tok *oau
 		// class and status.
 		msg := "userinfo request failed: " + kind
 		p.idpError(OpUserinfo, kind, msg, status)
-		return nil, &Error{Kind: obs.LoginOIDCExchange, Op: OpUserinfo, Err: errors.New(msg)}
+		return nil, &Error{Kind: obs.LoginOIDCExchange, Op: OpUserinfo, Err: err, msg: msg}
 	}
 	if ui.Subject != subject {
 		const msg = "userinfo subject does not match the ID token"
@@ -364,7 +398,7 @@ func (p *Provider) userinfo(ctx context.Context, prov *gooidc.Provider, tok *oau
 	out := map[string]any{}
 	if err := ui.Claims(&out); err != nil {
 		p.idpError(OpUserinfo, KindInvalidResponse, "userinfo claims do not decode", status)
-		return nil, &Error{Kind: obs.LoginOIDCExchange, Op: OpUserinfo, Err: fmt.Errorf("decode userinfo: %w", err)}
+		return nil, &Error{Kind: obs.LoginOIDCExchange, Op: OpUserinfo, Err: fmt.Errorf("decode userinfo: %w", err), msg: "userinfo claims do not decode"}
 	}
 	return out, nil
 }
@@ -403,8 +437,9 @@ func (p *Provider) idpError(op, kind, text string, status int) {
 }
 
 // IdPErrorText formats an IdP error for the oidc.idp_error log: the error
-// code, plus the description cut to 200 characters.
+// code cut to 64 characters, plus the description cut to 200.
 func IdPErrorText(code, description string) string {
+	code = cutN(code, maxErrorCode)
 	if description == "" {
 		return code
 	}
@@ -412,10 +447,11 @@ func IdPErrorText(code, description string) string {
 }
 
 // cut returns the first 200 characters of s.
-func cut(s string) string {
-	if utf8.RuneCountInString(s) <= maxErrorText {
+func cut(s string) string { return cutN(s, maxErrorText) }
+
+func cutN(s string, n int) string {
+	if utf8.RuneCountInString(s) <= n {
 		return s
 	}
-	r := []rune(s)
-	return string(r[:maxErrorText])
+	return string([]rune(s)[:n])
 }
