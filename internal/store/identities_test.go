@@ -91,12 +91,10 @@ func TestCreateSSOUserConflicts(t *testing.T) {
 	require.ErrorIs(t, err, ErrIdentityExists)
 	require.ErrorIs(t, err, ErrConflict)
 
-	taken, err := f.s.UsernameTaken(f.ctx, "bob")
+	_, err = f.s.UserByUsername(f.ctx, "bob")
+	require.ErrorIs(t, err, ErrNotFound, "no orphan user row")
+	_, err = f.s.UserByUsername(f.ctx, "alice")
 	require.NoError(t, err)
-	require.False(t, taken, "no orphan user row")
-	taken, err = f.s.UsernameTaken(f.ctx, "alice")
-	require.NoError(t, err)
-	require.True(t, taken)
 
 	// Even if the caller swallows the error and commits, nothing is left over.
 	require.NoError(t, f.s.InTx(f.ctx, func(tx *Tx) error {
@@ -104,9 +102,37 @@ func TestCreateSSOUserConflicts(t *testing.T) {
 		require.ErrorIs(t, err, ErrIdentityExists)
 		return nil
 	}))
-	taken, err = f.s.UsernameTaken(f.ctx, "carol")
+	_, err = f.s.UserByUsername(f.ctx, "carol")
+	require.ErrorIs(t, err, ErrNotFound)
+}
+
+func TestUsernameBySubject(t *testing.T) {
+	f := newFixture(t)
+	ssoUser(t, f, "alice", "sub-1")
+	name, err := f.s.UsernameBySubject(f.ctx, "https://idp", "sub-1")
 	require.NoError(t, err)
-	require.False(t, taken)
+	require.Equal(t, "alice", name)
+	_, err = f.s.UsernameBySubject(f.ctx, "https://idp", "sub-2")
+	require.ErrorIs(t, err, ErrNotFound)
+	_, err = f.s.UsernameBySubject(f.ctx, "https://other-idp", "sub-1")
+	require.ErrorIs(t, err, ErrNotFound, "matched by issuer and subject together")
+}
+
+func TestOIDCLoginExists(t *testing.T) {
+	f := newFixture(t)
+	ok, err := f.s.OIDCLoginExists(f.ctx, "h1")
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.NoError(t, f.s.CreateOIDCLogin(f.ctx, OIDCLogin{ID: "h1", State: "s", Nonce: "n", Verifier: "v",
+		ExpiresAt: f.clk.Now().Add(-time.Minute)}))
+	ok, err = f.s.OIDCLoginExists(f.ctx, "h1")
+	require.NoError(t, err)
+	require.True(t, ok, "expired rows exist until taken or reaped")
+	_, err = f.s.TakeOIDCLogin(f.ctx, "h1")
+	require.NoError(t, err)
+	ok, err = f.s.OIDCLoginExists(f.ctx, "h1")
+	require.NoError(t, err)
+	require.False(t, ok)
 }
 
 func TestCreateUserStillRefusesEmptyHash(t *testing.T) {
@@ -183,18 +209,21 @@ func TestCountUsersAndHasSSOAdmin(t *testing.T) {
 	}, c)
 
 	// The bootstrap admin is a password user; a disabled SSO admin does not count.
-	ok, err := f.s.HasSSOAdmin(f.ctx)
+	ok, err := f.s.HasSSOAdmin(f.ctx, "https://idp")
 	require.NoError(t, err)
 	require.False(t, ok)
 
 	// A non-admin grant does not count either.
 	require.NoError(t, f.s.AddGrant(f.ctx, active.Principal(), api.RoleSubmit, "*", "test"))
-	ok, err = f.s.HasSSOAdmin(f.ctx)
+	ok, err = f.s.HasSSOAdmin(f.ctx, "https://idp")
 	require.NoError(t, err)
 	require.False(t, ok)
 
 	require.NoError(t, f.s.AddGrant(f.ctx, active.Principal(), api.RoleAdmin, "*", "test"))
-	ok, err = f.s.HasSSOAdmin(f.ctx)
+	ok, err = f.s.HasSSOAdmin(f.ctx, "https://idp")
 	require.NoError(t, err)
 	require.True(t, ok)
+	ok, err = f.s.HasSSOAdmin(f.ctx, "https://another-idp")
+	require.NoError(t, err)
+	require.False(t, ok, "an admin linked to another issuer cannot sign in")
 }

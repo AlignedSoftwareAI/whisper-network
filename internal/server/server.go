@@ -430,7 +430,7 @@ type Server struct {
 	vad        *models.Model
 	ui         http.Handler
 	handler    http.Handler
-	oidc       *oidc.Provider // nil unless Config.OIDCIssuer is set
+	oidc       *oidc.Provider // nil unless Config.OIDCIssuer is set; Start runs its discovery
 
 	// Admission control (limits.go).
 	passwords  *gate        // argon2id hashing, bounded by memory
@@ -453,8 +453,10 @@ type Server struct {
 	loops    sync.WaitGroup
 }
 
-// New builds a server. It does not start background loops or listeners;
-// use Serve (or Handler plus Start in tests).
+// New builds a server. It does not start background loops, listeners or
+// OIDC discovery; use Serve (or Handler plus Start in tests). With
+// Config.OIDCIssuer set it builds the (not yet ready) OIDC provider and
+// logs the sign-in configuration.
 func New(cfg Config, deps Deps) (*Server, error) {
 	cfg.applyDefaults()
 	if err := cfg.Validate(); err != nil {
@@ -542,10 +544,11 @@ func New(cfg Config, deps Deps) (*Server, error) {
 		MaxUploadBytes:  cfg.MaxUploadBytes,
 		UsersChanged:    s.refreshUsers,
 		OIDCUserCreated: s.metrics.OIDCUserCreated,
+		OIDCRequire:     cfg.OIDCRequire,
 		Now:             s.now,
 	}
 	s.refreshUsers(s.bg)
-	s.startOIDC()
+	s.setupOIDC()
 	if deps.UI != nil {
 		s.ui = deps.UI(s)
 	}
@@ -559,11 +562,10 @@ func New(cfg Config, deps Deps) (*Server, error) {
 	return s, nil
 }
 
-// startOIDC logs the sign-in configuration and its warnings and, when
-// OIDCIssuer is set, starts the provider's background discovery for the
-// server's lifetime (Close stops and waits for it). Never logged: the
-// client secret and claim values.
-func (s *Server) startOIDC() {
+// setupOIDC logs the sign-in configuration and its warnings and, when
+// OIDCIssuer is set, builds the provider (Start runs its discovery). Never
+// logged: the client secret and claim values.
+func (s *Server) setupOIDC() {
 	cfg := &s.cfg
 	if cfg.OIDCIssuer == "" {
 		return
@@ -579,25 +581,26 @@ func (s *Server) startOIDC() {
 	if !cfg.DisablePasswordLogin {
 		methods = append([]string{string(MethodPassword)}, methods...)
 	}
-	obs.Info(&s.log, obs.EventServerAuthConfig).Str("oidc_issuer", cfg.OIDCIssuer).Str("oidc_client_id", cfg.OIDCClientID).
-		Strs("oidc_require", names).Bool("oidc_allow_any_user", cfg.OIDCAllowAnyUser).
-		Strs("ui_login_methods", methods).Msg("OIDC single sign-on enabled")
+	obs.Info(&s.log, obs.EventServerAuthConfig).Str(obs.FieldOIDCIssuer, cfg.OIDCIssuer).
+		Str(obs.FieldOIDCClientID, cfg.OIDCClientID).Strs(obs.FieldOIDCRequire, names).
+		Bool(obs.FieldOIDCAllowAnyUser, cfg.OIDCAllowAnyUser).Strs(obs.FieldUILoginMethods, methods).
+		Msg("OIDC single sign-on enabled")
 	if cfg.OIDCAllowAnyUser {
-		obs.Warn(&s.log, obs.EventServerAuthConfig).Str("setting", "--oidc-allow-any-user").
+		obs.Warn(&s.log, obs.EventServerAuthConfig).Str(obs.FieldSetting, "--oidc-allow-any-user").
 			Msg("--oidc-allow-any-user: anyone the identity provider authenticates gets an account")
 	}
 	if cfg.DisablePasswordLogin {
-		ok, err := s.st.HasSSOAdmin(s.bg)
+		ok, err := s.st.HasSSOAdmin(s.bg, cfg.OIDCIssuer)
 		switch {
 		case err != nil:
 			obs.Error(&s.log, obs.EventServerAuthConfig).Err(err).Msg("checking for an SSO-linked admin")
 		case !ok:
-			obs.Warn(&s.log, obs.EventServerAuthConfig).Str("setting", "--disable-password-login").
-				Msg("--disable-password-login is set and no SSO-linked user holds admin; " +
+			obs.Warn(&s.log, obs.EventServerAuthConfig).Str(obs.FieldSetting, "--disable-password-login").
+				Msg("--disable-password-login is set and no user signing in with this issuer holds admin; " +
 					"grant one with the admin command after their first sign-in")
 		}
 	}
-	s.oidc = oidc.New(s.bg, oidc.Config{
+	s.oidc = oidc.New(oidc.Config{
 		Issuer: cfg.OIDCIssuer, ClientID: cfg.OIDCClientID, ClientSecret: cfg.OIDCClientSecret,
 		RedirectURL: cfg.PublicURL + oidcCallbackPath, Scopes: cfg.OIDCScopes, HTTPClient: s.httpClient,
 	}, s.log, s.metrics)
@@ -609,7 +612,7 @@ func (s *Server) refreshUsers(ctx context.Context) {
 	counts, err := s.st.CountUsers(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
-			s.log.Error().Err(err).Msg("counting users for whisper_users")
+			s.log.Warn().Err(err).Msg("counting users for whisper_users")
 		}
 		return
 	}
@@ -635,9 +638,6 @@ func (s *Server) Close() {
 	s.bgCancel()
 	s.loops.Wait()
 	s.models.wait()
-	if s.oidc != nil {
-		s.oidc.Wait()
-	}
 }
 
 // leaseTTL is how long a lease lives without a heartbeat (DESIGN.md §8.3).
@@ -650,7 +650,8 @@ func (s *Server) maxSamples() int64 {
 // Start prepares the data for serving and starts the background loops,
 // which stop when ctx is cancelled: live leases are extended by one TTL
 // (restart grace, DESIGN.md §8.3) *before* the reaper can expire them, and
-// orphaned partial files are swept.
+// orphaned partial files are swept. With OIDC configured it also starts the
+// provider's discovery, which retries until it succeeds or the loops stop.
 func (s *Server) Start(ctx context.Context) error {
 	n, err := s.st.ExtendLiveLeases(ctx, s.leaseTTL())
 	if err != nil {
@@ -670,6 +671,9 @@ func (s *Server) Start(ctx context.Context) error {
 	running.Go(func() { s.loop(ctx, s.cfg.ReapInterval, s.reapOnce) })
 	running.Go(func() { s.loop(ctx, s.cfg.StatsInterval, s.refreshStats) })
 	running.Go(func() { s.loop(ctx, s.cfg.SweepInterval, s.sweep) })
+	if s.oidc != nil {
+		running.Go(func() { s.oidc.Discover(ctx) })
+	}
 	s.loops.Go(func() {
 		running.Wait()
 		stop()

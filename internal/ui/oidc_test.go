@@ -414,7 +414,7 @@ func TestOIDCRequiredClaim(t *testing.T) {
 	_, err := e.st.UserByUsername(e.ctx, "sam")
 	assert.ErrorIs(t, err, store.ErrNotFound, "no account for a refused person")
 	assertRefusal(t, e, "oidc_claim", 1, "")
-	assert.Equal(t, "groups", e.lastDenied()[fieldClaim], "the claim's name only")
+	assert.Equal(t, "groups", e.lastDenied()[obs.FieldClaim], "the claim's name only")
 	assert.NotContains(t, string(e.logs.Bytes()), "other-team", "never a claim value")
 
 	claims["groups"] = []any{"staff", "whisper-users"}
@@ -455,6 +455,7 @@ func TestOIDCUnavailable(t *testing.T) {
 	idp := oidctest.New(t)
 	idp.FailDiscovery(true)
 	e := newEnv(t, withOIDC(idp))
+	e.start()
 	b := e.browser()
 	resp, body := b.ssoStartResp("")
 	assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)

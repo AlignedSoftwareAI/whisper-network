@@ -160,13 +160,22 @@ func withOIDC(idp *oidctest.Fake) func(*server.Config) {
 }
 
 // newOIDCEnv is newEnv with single sign-on against a fresh fake IdP; it
-// waits for discovery to succeed.
+// starts the server (which runs discovery) and waits for discovery to
+// succeed.
 func newOIDCEnv(t *testing.T, opts ...func(*server.Config)) (*env, *oidctest.Fake) {
 	t.Helper()
 	idp := oidctest.New(t)
 	e := newEnv(t, append([]func(*server.Config){withOIDC(idp)}, opts...)...)
+	e.start()
 	require.Eventually(t, e.srv.OIDC().Ready, 5*time.Second, 10*time.Millisecond)
 	return e, idp
+}
+
+// start starts the server's background loops (and OIDC discovery) for the
+// test's lifetime.
+func (e *env) start() {
+	e.t.Helper()
+	require.NoError(e.t, e.srv.Start(e.ctx))
 }
 
 // client creates an API client and returns its token.

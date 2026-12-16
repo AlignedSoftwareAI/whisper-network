@@ -1,31 +1,25 @@
 package ui
 
 import (
-	"context"
-	"crypto/rand"
-	"crypto/subtle"
-	"encoding/base64"
 	"errors"
 	"net/http"
-	"time"
 
 	"github.com/rs/zerolog"
-	"golang.org/x/oauth2"
 
-	"github.com/deweysasser/whisper-network/internal/auth"
 	"github.com/deweysasser/whisper-network/internal/auth/oidc"
 	"github.com/deweysasser/whisper-network/internal/obs"
 	"github.com/deweysasser/whisper-network/internal/server"
-	"github.com/deweysasser/whisper-network/internal/store"
 )
 
 // Single sign-on (OIDC authorization-code flow with PKCE). GET
-// /ui/oidc/start stores the attempt's state, nonce, PKCE verifier and
-// return path under the sha256 of a random cookie value (wn_oidc) and sends
-// the browser to the IdP; GET /ui/oidc/callback takes that row (single
-// use), checks state, redeems the code, applies the required-claim gate
-// and finds or creates the user (Ops.OIDCSignIn) before starting a session
-// through the same StartSession as password sign-in.
+// /ui/oidc/start has the server store a new attempt (Server.BeginOIDC),
+// sets the wn_oidc cookie to the value naming it and sends the browser to
+// the IdP; GET /ui/oidc/callback consumes the attempt
+// (Server.TakeOIDCAttempt), and the server redeems the code, applies the
+// required-claim gate and finds or creates the user (Server.FinishOIDC)
+// before the UI starts a session through the same StartSession as
+// password sign-in. The UI keeps HTTP, cookies, rendering and each
+// refusal's metric, log and audit entry.
 //
 // Never logged, audited or used as a label: the code, state, nonce,
 // verifier, cookie value, tokens, subject and claim values (only a failed
@@ -33,19 +27,9 @@ import (
 
 const (
 	// oidcCookieName holds a random value whose sha256 keys the in-flight
-	// sign-in (store.OIDCLogin). Scoped to /ui/oidc.
+	// sign-in. Scoped to /ui/oidc.
 	oidcCookieName = "wn_oidc"
 	oidcCookiePath = "/ui/oidc"
-	// oidcLoginTTL is how long a started sign-in may take at the IdP.
-	oidcLoginTTL = 10 * time.Minute
-	// oidcCookieBytes is the cookie value's entropy.
-	oidcCookieBytes = 32
-	// fieldClaim names the required claim a refused sign-in lacked (its
-	// name only, never its value).
-	fieldClaim = "claim"
-	// reasonUsernameExhausted is logged when a first sign-in finds no free
-	// username; it is a server error, not a sign-in outcome.
-	reasonUsernameExhausted = "username_exhausted"
 )
 
 // The sign-in methods: the method label of whisper_ui_logins_total.
@@ -107,11 +91,11 @@ func (u *UI) refuse(w http.ResponseWriter, r *http.Request, f refusal, view logi
 	u.render(w, r, nil, f.status, "login", "Sign in", view)
 }
 
-// handleOIDCStart begins a single sign-on: it stores the attempt and
-// redirects to the IdP. Rate limited per client IP with password sign-in.
+// handleOIDCStart begins a single sign-on: the server stores the attempt
+// and the browser is sent to the IdP. Rate limited per client IP with
+// password sign-in.
 func (u *UI) handleOIDCStart(w http.ResponseWriter, r *http.Request) {
-	p := u.srv.OIDC()
-	if p == nil {
+	if !u.srv.OIDCEnabled() {
 		u.fail(w, r, nil, errNotFound)
 		return
 	}
@@ -123,54 +107,32 @@ func (u *UI) handleOIDCStart(w http.ResponseWriter, r *http.Request) {
 			msg: msgRateLimited, noAudit: true}, view)
 		return
 	}
-	unavailable := refusal{method: loginOIDC, outcome: obs.LoginOIDCUnavailable,
-		status: http.StatusServiceUnavailable, msg: msgSSOUnavailable}
-	if !p.Ready() {
-		u.refuse(w, r, unavailable, view)
-		return
-	}
-	cookie, err := randomCookie()
-	if err != nil {
-		u.fail(w, r, nil, err)
-		return
-	}
-	state, err := auth.NewCSRFToken()
-	if err != nil {
-		u.fail(w, r, nil, err)
-		return
-	}
-	nonce, err := auth.NewCSRFToken()
-	if err != nil {
-		u.fail(w, r, nil, err)
-		return
-	}
-	verifier := oauth2.GenerateVerifier()
-	authURL, err := p.AuthURL(state, nonce, verifier)
+	cookie, authURL, err := u.srv.BeginOIDC(r.Context(), next)
 	if errors.Is(err, oidc.ErrUnavailable) {
-		u.refuse(w, r, unavailable, view)
+		u.refuse(w, r, unavailableRefusal(w), view)
 		return
 	}
 	if err != nil {
 		u.fail(w, r, nil, err)
 		return
 	}
-	err = u.srv.Store().CreateOIDCLogin(r.Context(), store.OIDCLogin{ID: auth.HashToken(cookie), State: state,
-		Nonce: nonce, Verifier: verifier, Next: next, ExpiresAt: u.srv.Now().Add(oidcLoginTTL)})
-	if err != nil {
-		u.fail(w, r, nil, err)
-		return
-	}
-	u.setOIDCCookie(w, cookie, int(oidcLoginTTL/time.Second))
+	u.setOIDCCookie(w, cookie, int(server.OIDCAttemptTTL.Seconds()))
 	http.Redirect(w, r, authURL, http.StatusFound)
 }
 
-// handleOIDCCallback completes a single sign-on. The attempt is taken
-// (deleted) and the cookie cleared whatever the outcome, so a callback URL
-// can be used once. The return path is the one stored at start; a next on
-// the callback's query is ignored.
+// unavailableRefusal returns the refusal shown while the IdP is not yet
+// discovered.
+func unavailableRefusal(w http.ResponseWriter) refusal {
+	return refusal{method: loginOIDC, outcome: obs.LoginOIDCUnavailable, status: http.StatusServiceUnavailable,
+		msg: msgSSOUnavailable}
+}
+
+// handleOIDCCallback completes a single sign-on. The attempt is consumed
+// and the cookie cleared whatever the outcome, so a callback URL can be
+// used once. The return path is the one stored at start; a next on the
+// callback's query is ignored.
 func (u *UI) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
-	p := u.srv.OIDC()
-	if p == nil {
+	if !u.srv.OIDCEnabled() {
 		u.fail(w, r, nil, errNotFound)
 		return
 	}
@@ -178,20 +140,11 @@ func (u *UI) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	u.setOIDCCookie(w, "", -1)
 
-	var attempt *store.OIDCLogin
-	if c, err := r.Cookie(oidcCookieName); err == nil && c.Value != "" {
-		switch l, err := u.srv.Store().TakeOIDCLogin(ctx, auth.HashToken(c.Value)); {
-		case err == nil:
-			attempt = l
-		case !errors.Is(err, store.ErrNotFound):
-			u.fail(w, r, nil, err)
-			return
-		}
+	var cookie string
+	if c, err := r.Cookie(oidcCookieName); err == nil {
+		cookie = c.Value
 	}
 	view := u.newLoginView("/ui/")
-	if attempt != nil {
-		view.Next = safeNext(attempt.Next)
-	}
 	refuse := func(f refusal) { f.method = loginOIDC; u.refuse(w, r, f, view) }
 
 	// Only a callback that consumed a valid attempt (started through the
@@ -199,61 +152,60 @@ func (u *UI) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	// and an audit row each would let them flood the database. They are
 	// still counted and logged. A forged ?error= without a valid attempt
 	// is just such a refusal.
-	if attempt == nil || !u.srv.Now().Before(attempt.ExpiresAt) ||
-		subtle.ConstantTimeCompare([]byte(q.Get("state")), []byte(attempt.State)) != 1 {
+	attempt, err := u.srv.TakeOIDCAttempt(ctx, cookie, q.Get("state"))
+	if errors.Is(err, server.ErrNoOIDCAttempt) {
 		refuse(refusal{outcome: obs.LoginOIDCState, status: http.StatusBadRequest, msg: msgSSOExpired, noAudit: true})
 		return
 	}
+	if err != nil {
+		u.fail(w, r, nil, err)
+		return
+	}
+	view.Next = safeNext(attempt.Next)
+
 	if code := q.Get("error"); code != "" {
 		// The IdP's error code and description are its own text, cut short.
 		obs.Warn(&u.log, obs.EventOIDCIdPError).Str(obs.FieldOp, oidc.OpAuthorize).
 			Str(obs.FieldError, oidc.IdPErrorText(code, q.Get("error_description"))).
 			Msg("identity provider returned an error")
-		refuse(refusal{outcome: obs.LoginOIDCIdPError, status: http.StatusBadRequest,
-			msg: "Sign-in was cancelled or refused by " + u.srv.OIDCName() + "."})
+		refuse(refusal{outcome: obs.LoginOIDCIdPError, status: http.StatusBadRequest, msg: msgSSOCancelled(u.srv.OIDCName())})
 		return
 	}
-
-	id, err := p.Exchange(ctx, q.Get("code"), attempt.Verifier, attempt.Nonce)
-	if err != nil {
-		f := exchangeRefusal(err)
-		if f.outcome != obs.LoginOIDCUnavailable {
-			f.msg = msgSSOFailed
+	user, created, err := u.srv.FinishOIDC(ctx, attempt, q.Get("code"))
+	var refused *server.SignInRefused
+	switch {
+	case errors.Is(err, oidc.ErrUnavailable):
+		refuse(unavailableRefusal(w))
+		return
+	case errors.As(err, &refused):
+		f := refusal{outcome: refused.Outcome, status: http.StatusForbidden, msg: msgSSONotAllowed,
+			user: refused.Username, auditAs: refused.Username}
+		if refused.Claim != "" {
+			f.fields = func(ev *zerolog.Event) { ev.Str(obs.FieldClaim, refused.Claim) }
 		}
 		refuse(f)
 		return
-	}
-
-	if failed, ok := auth.MatchClaims(id.Claims, u.srv.OIDCRequire()); !ok {
-		name := u.linkedUsername(ctx, id)
-		refuse(refusal{outcome: obs.LoginOIDCClaim, status: http.StatusForbidden, msg: msgSSONotAllowed,
-			user: name, auditAs: name, fields: func(ev *zerolog.Event) { ev.Str(fieldClaim, failed) }})
-		return
-	}
-
-	user, created, err := u.srv.Ops().OIDCSignIn(ctx, id)
-	switch {
-	case errors.Is(err, server.ErrUserDisabled):
-		name := u.linkedUsername(ctx, id)
-		refuse(refusal{outcome: obs.LoginDisabled, status: http.StatusForbidden, msg: msgSSONotAllowed,
-			user: name, auditAs: name})
-		return
-	case errors.Is(err, store.ErrConflict):
+	case errors.Is(err, server.ErrNoFreeUsername):
 		// Every username candidate is taken. Not a refusal of the person:
 		// a server error, with no sign-in outcome.
-		u.log.Error().Err(err).Str(obs.FieldMethod, loginOIDC).Str(obs.FieldReason, reasonUsernameExhausted).
-			Str(obs.FieldRoute, routeOf(r)).Str(obs.FieldRemote, u.srv.ClientIP(r)).
-			Msg("single sign-on found no free username for a new account")
+		obs.Error(&u.log, obs.EventAuthError).Err(err).Str(obs.FieldMethod, loginOIDC).
+			Str(obs.FieldReason, server.ReasonUsernameExhausted).Str(obs.FieldRoute, routeOf(r)).
+			Str(obs.FieldRemote, u.srv.ClientIP(r)).Msg("single sign-on found no free username for a new account")
 		u.fail(w, r, nil, &uiError{http.StatusInternalServerError, "Something went wrong."})
 		return
 	case err != nil:
+		var oe *oidc.Error
+		if errors.As(err, &oe) {
+			refuse(exchangeRefusal(oe))
+			return
+		}
 		u.fail(w, r, nil, err)
 		return
 	}
 
 	_, err = u.srv.StartSession(w, r, user, server.LoginInfo{Method: server.MethodOIDC, NewUser: created})
 	if errors.Is(err, server.ErrBadCredentials) {
-		// Disabled between OIDCSignIn and the session's transaction.
+		// Disabled between FinishOIDC and the session's transaction.
 		refuse(refusal{outcome: obs.LoginDisabled, status: http.StatusForbidden, msg: msgSSONotAllowed,
 			user: user.Username, auditAs: user.Username})
 		return
@@ -266,48 +218,20 @@ func (u *UI) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, view.Next, http.StatusSeeOther)
 }
 
-// exchangeRefusal maps a failed Exchange to its outcome and status: 502
-// when the IdP call failed, 400 when its answer was unacceptable. The
-// logged error is oidc.Error's text, which holds no tokens or claim values.
-func exchangeRefusal(err error) refusal {
-	if errors.Is(err, oidc.ErrUnavailable) {
-		return refusal{outcome: obs.LoginOIDCUnavailable, status: http.StatusServiceUnavailable, msg: msgSSOUnavailable}
-	}
-	f := refusal{outcome: obs.LoginOIDCExchange, status: http.StatusBadGateway}
-	var oe *oidc.Error
-	if !errors.As(err, &oe) {
-		f.fields = func(ev *zerolog.Event) { ev.Str(obs.FieldError, "code exchange failed") }
-		return f
-	}
-	if oe.Kind == obs.LoginOIDCToken {
+// msgSSOCancelled is the message for an IdP's error redirect.
+func msgSSOCancelled(idp string) string { return "Sign-in was cancelled or refused by " + idp + "." }
+
+// exchangeRefusal maps a failed exchange to its outcome and status: 502
+// (oidc_exchange) when the IdP call failed, 400 (oidc_token) when its
+// answer was unacceptable. The logged error is oidc.Error's text, which
+// holds no tokens or claim values.
+func exchangeRefusal(oe *oidc.Error) refusal {
+	f := refusal{outcome: obs.LoginOIDCExchange, status: http.StatusBadGateway, msg: msgSSOFailed}
+	if oe.Kind == oidc.KindToken {
 		f.outcome, f.status = obs.LoginOIDCToken, http.StatusBadRequest
 	}
 	f.fields = func(ev *zerolog.Event) { ev.Str(obs.FieldOp, oe.Op).Str(obs.FieldError, oe.Error()) }
 	return f
-}
-
-// linkedUsername returns the username linked to id's (issuer, subject), or
-// "" if none, so a refusal names the account only when one exists.
-func (u *UI) linkedUsername(ctx context.Context, id *oidc.Identity) string {
-	var userID int64
-	err := u.srv.Store().InTx(ctx, func(tx *store.Tx) error {
-		ident, err := tx.IdentityBySubject(ctx, id.Issuer, id.Subject)
-		if err != nil {
-			return err
-		}
-		userID = ident.UserID
-		return nil
-	})
-	if err == nil {
-		var usr *store.User
-		if usr, err = u.srv.Store().UserByID(ctx, userID); err == nil {
-			return usr.Username
-		}
-	}
-	if !errors.Is(err, store.ErrNotFound) {
-		u.log.Error().Err(err).Msg("looking up the account of a refused single sign-on")
-	}
-	return ""
 }
 
 // setOIDCCookie sets wn_oidc for maxAge seconds; a negative maxAge clears
@@ -315,13 +239,4 @@ func (u *UI) linkedUsername(ctx context.Context, id *oidc.Identity) string {
 func (u *UI) setOIDCCookie(w http.ResponseWriter, value string, maxAge int) {
 	http.SetCookie(w, &http.Cookie{Name: oidcCookieName, Value: value, Path: oidcCookiePath, MaxAge: maxAge,
 		HttpOnly: true, Secure: u.srv.CookieSecure(), SameSite: http.SameSiteLaxMode})
-}
-
-// randomCookie returns oidcCookieBytes of randomness, base64url encoded.
-func randomCookie() (string, error) {
-	b := make([]byte, oidcCookieBytes)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(b), nil
 }

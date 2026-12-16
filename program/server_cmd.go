@@ -133,22 +133,6 @@ func (c *ServerCmd) oidcRequire() ([]auth.ClaimRequirement, error) {
 	return out, nil
 }
 
-// oidcScopes is --oidc-scopes with "openid" first and no empty or
-// repeated entries.
-func (c *ServerCmd) oidcScopes() []string {
-	out := []string{"openid"}
-	seen := map[string]bool{"openid": true}
-	for _, s := range c.OIDCScopes {
-		s = strings.TrimSpace(s)
-		if s == "" || seen[s] {
-			continue
-		}
-		seen[s] = true
-		out = append(out, s)
-	}
-	return out
-}
-
 func (c *ServerCmd) storeTuning() (sched.ClassWeights, map[string]float64, error) {
 	cw, err := server.ParseFactors(c.ClassWeights)
 	if err != nil {
@@ -262,7 +246,7 @@ func (c *ServerCmd) serverConfig() (server.Config, error) {
 	cfg.OIDCClientID = c.OIDCClientID
 	cfg.OIDCClientSecret = c.OIDCClientSecret
 	cfg.OIDCName = c.OIDCName
-	cfg.OIDCScopes = c.oidcScopes()
+	cfg.OIDCScopes = c.OIDCScopes // normalized by internal/auth/oidc
 	cfg.OIDCRequire = require
 	cfg.OIDCAllowAnyUser = c.OIDCAllowAnyUser
 	cfg.DisablePasswordLogin = c.DisablePasswordLogin

@@ -28,7 +28,7 @@ type loginView struct {
 // newLoginView is the login page for return path next.
 func (u *UI) newLoginView(next string) loginView {
 	v := loginView{Next: next, Password: u.srv.PasswordLoginEnabled()}
-	if u.srv.OIDC() != nil {
+	if u.srv.OIDCEnabled() {
 		v.SSO = u.srv.OIDCName()
 	}
 	return v

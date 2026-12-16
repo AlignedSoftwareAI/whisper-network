@@ -9,9 +9,12 @@ package oidc
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -24,9 +27,10 @@ import (
 )
 
 // Operations. Discovery, exchange and userinfo are the op label of the IdP
-// metrics; the op field of oidc.idp_error is one of discovery, exchange,
-// userinfo or authorize (the IdP's ?error= on the redirect back, logged by
-// the UI). OpVerify is used only in Error.Op.
+// metrics. The op field of oidc.idp_error is one of authorize (the IdP's
+// ?error= on the redirect back, logged by the UI), exchange or userinfo;
+// a failed discovery is logged as oidc.provider instead. OpVerify is used
+// only in Error.Op.
 const (
 	OpDiscovery = "discovery"
 	OpExchange  = "exchange"
@@ -43,8 +47,22 @@ const (
 	KindInvalidResponse = "invalid_response"
 )
 
+// Error kinds (Error.Kind) of a failed Exchange.
+const (
+	// KindExchange: the token or userinfo call failed (the IdP is
+	// unreachable or refused the request).
+	KindExchange = "exchange"
+	// KindToken: the IdP answered, but the response or ID token is
+	// unacceptable.
+	KindToken = "token"
+)
+
 // clientTimeout bounds every IdP HTTP call.
 const clientTimeout = 10 * time.Second
+
+// maxBody caps every IdP response body; reading past it fails, and the
+// call is classified invalid_response.
+const maxBody = 1 << 20
 
 // maxErrorText is the longest IdP error text that is logged.
 const maxErrorText = 200
@@ -59,11 +77,15 @@ var ErrUnavailable = errors.New("oidc: identity provider not yet available")
 // verifier.
 var ErrMissingParam = errors.New("oidc: state, nonce and verifier are required")
 
+// errBodyTooLarge is a response body past maxBody.
+var errBodyTooLarge = errors.New("oidc: identity provider response is larger than 1 MiB")
+
 // Config configures a Provider.
 type Config struct {
 	Issuer, ClientID, ClientSecret, RedirectURL string
-	// Scopes requested; "openid" is always included, and nil means
-	// openid, email, profile.
+	// Scopes requested; "openid" is always added first, entries are
+	// trimmed, empty and repeated ones dropped, and nil means openid,
+	// email, profile.
 	Scopes []string
 	// HTTPClient is used for IdP calls; nil means a default client. Its
 	// timeout is capped at 10 s.
@@ -82,12 +104,12 @@ type Identity struct {
 	Claims map[string]any
 }
 
-// Error is a failed Exchange. Kind is obs.LoginOIDCExchange (the token or
-// userinfo call failed) or obs.LoginOIDCToken (the response or ID token was
-// unacceptable). Its text is a fixed description of the failure (or the
-// IdP's error code and description) and holds no tokens, codes or claim
-// values, so it is safe to log; Err, reachable with errors.As and
-// errors.Is, may embed claim values and must not be logged.
+// Error is a failed Exchange. Kind is KindExchange (the token or userinfo
+// call failed) or KindToken (the response or ID token was unacceptable).
+// Its text is a fixed description of the failure (or the IdP's error code
+// and description) and holds no tokens, codes or claim values, so it is
+// safe to log; Err, reachable with errors.As and errors.Is, may embed claim
+// values and must not be logged.
 type Error struct {
 	Kind string
 	Op   string
@@ -115,8 +137,6 @@ type Provider struct {
 	m      *obs.Metrics
 	tune   tuning
 	state  atomic.Pointer[discovered]
-	// done is closed when the discovery goroutine exits.
-	done chan struct{}
 }
 
 type discovered struct {
@@ -135,29 +155,26 @@ type tuning struct {
 
 var defaultTuning = tuning{initial: time.Second, max: time.Minute, errorAfter: 5 * time.Minute}
 
-// New returns a Provider and starts discovery in the background, retrying
-// with backoff (1 s doubling to 60 s) until it succeeds or ctx is cancelled.
-// It sets whisper_oidc_provider_ready to 0 now and to 1 on success.
-func New(ctx context.Context, cfg Config, log zerolog.Logger, m *obs.Metrics) *Provider {
-	return newProvider(ctx, cfg, log, m, defaultTuning)
+// New returns a Provider that is not yet ready: Discover makes it so. It
+// sets whisper_oidc_provider_ready to 0.
+func New(cfg Config, log zerolog.Logger, m *obs.Metrics) *Provider {
+	return newProvider(cfg, log, m, defaultTuning)
 }
 
-func newProvider(ctx context.Context, cfg Config, log zerolog.Logger, m *obs.Metrics, t tuning) *Provider {
+func newProvider(cfg Config, log zerolog.Logger, m *obs.Metrics, t tuning) *Provider {
 	p := &Provider{
 		cfg:    cfg,
 		client: httpClient(cfg.HTTPClient),
 		log:    log,
 		m:      m,
 		tune:   t,
-		done:   make(chan struct{}),
 	}
 	m.SetOIDCReady(false)
-	go p.discover(ctx)
 	return p
 }
 
 // httpClient copies base (or a fresh client), caps its timeout and wraps its
-// transport to record response status codes.
+// transport to record response status codes and cap response bodies.
 func httpClient(base *http.Client) *http.Client {
 	c := &http.Client{}
 	if base != nil {
@@ -176,17 +193,46 @@ func httpClient(base *http.Client) *http.Client {
 
 // statusKey carries a *int that statusTransport fills with the response
 // status, so a failed call can be classified even when the library's error
-// does not expose it.
+// does not expose it. It is set only on the context of one call, never on
+// a context go-oidc keeps.
 type statusKey struct{}
 
+// statusTransport records response statuses (see statusKey) and caps
+// response bodies at maxBody.
 type statusTransport struct{ base http.RoundTripper }
 
 func (s statusTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	resp, err := s.base.RoundTrip(r)
-	if p, ok := r.Context().Value(statusKey{}).(*int); ok && resp != nil {
-		*p = resp.StatusCode
+	if resp != nil {
+		if p, ok := r.Context().Value(statusKey{}).(*int); ok {
+			*p = resp.StatusCode
+		}
+		if resp.Body != nil {
+			resp.Body = &cappedBody{ReadCloser: resp.Body, left: maxBody}
+		}
 	}
 	return resp, err
+}
+
+// cappedBody fails a read that would pass maxBody bytes.
+type cappedBody struct {
+	io.ReadCloser
+	left int64
+}
+
+func (c *cappedBody) Read(p []byte) (int, error) {
+	if c.left < 0 {
+		return 0, errBodyTooLarge
+	}
+	if int64(len(p)) > c.left+1 {
+		p = p[:c.left+1]
+	}
+	n, err := c.ReadCloser.Read(p)
+	c.left -= int64(n)
+	if c.left < 0 {
+		return n - 1, errBodyTooLarge
+	}
+	return n, err
 }
 
 // callCtx returns ctx carrying the IdP client and a status recorder.
@@ -207,14 +253,17 @@ func classify(status int) string {
 	}
 }
 
-func (p *Provider) discover(ctx context.Context) {
-	defer close(p.done)
+// Discover runs discovery until it succeeds or ctx is cancelled, retrying
+// with backoff (1 s doubling to 60 s), and then returns. On success it
+// sets whisper_oidc_provider_ready to 1 and the Provider is Ready. Run it
+// once, on its own goroutine.
+func (p *Provider) Discover(ctx context.Context) {
 	delay := p.tune.initial
 	var firstFail time.Time
 	for attempt := 1; ; attempt++ {
 		var status int
 		start := time.Now()
-		prov, err := gooidc.NewProvider(p.callCtx(ctx, &status), p.cfg.Issuer)
+		prov, err := p.discoverOnce(ctx, &status)
 		d := time.Since(start)
 		if ctx.Err() != nil {
 			return
@@ -266,29 +315,81 @@ func (p *Provider) discover(ctx context.Context) {
 	}
 }
 
-// scopes returns the requested scopes with "openid" first and no
-// duplicates; nil means openid, email, profile.
-func scopes(in []string) []string {
-	if len(in) == 0 {
-		in = []string{"email", "profile"}
+// supportedAlgs are the ID-token signing algorithms go-oidc verifies (its
+// NewProvider drops any others the IdP advertises, such as none or HS256).
+var supportedAlgs = map[string]bool{
+	gooidc.RS256: true, gooidc.RS384: true, gooidc.RS512: true,
+	gooidc.ES256: true, gooidc.ES384: true, gooidc.ES512: true,
+	gooidc.PS256: true, gooidc.PS384: true, gooidc.PS512: true,
+	gooidc.EdDSA: true,
+}
+
+// discoverOnce fetches the discovery document, recording its status in
+// *status, and builds the go-oidc Provider. It does what gooidc.NewProvider
+// does (exact issuer match, supported algorithms only) but keeps the
+// status recorder on this one request: the Provider is built from a
+// context carrying only the HTTP client, which go-oidc keeps for later
+// calls such as JWKS refreshes.
+func (p *Provider) discoverOnce(ctx context.Context, status *int) (*gooidc.Provider, error) {
+	wellKnown := strings.TrimSuffix(p.cfg.Issuer, "/") + "/.well-known/openid-configuration"
+	req, err := http.NewRequestWithContext(p.callCtx(ctx, status), http.MethodGet, wellKnown, nil)
+	if err != nil {
+		return nil, err
 	}
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read discovery document: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		// The body is the IdP's text: left out.
+		return nil, fmt.Errorf("discovery document: HTTP %d", resp.StatusCode)
+	}
+	var pc gooidc.ProviderConfig
+	if err := json.Unmarshal(body, &pc); err != nil {
+		return nil, errors.New("discovery document does not decode")
+	}
+	if pc.IssuerURL != p.cfg.Issuer {
+		return nil, errors.New("discovery document's issuer does not match the configured issuer")
+	}
+	if pc.AuthURL == "" || pc.TokenURL == "" || pc.JWKSURL == "" {
+		return nil, errors.New("discovery document lacks an authorization, token or jwks endpoint")
+	}
+	algs := pc.Algorithms[:0:0]
+	for _, a := range pc.Algorithms {
+		if supportedAlgs[a] {
+			algs = append(algs, a)
+		}
+	}
+	pc.Algorithms = algs
+	return pc.NewProvider(gooidc.ClientContext(context.WithoutCancel(ctx), p.client)), nil
+}
+
+// scopes returns the requested scopes with "openid" first, each trimmed,
+// and no empty or repeated entries; nil (or nothing left) means openid,
+// email, profile. It is the one place scopes are normalized.
+func scopes(in []string) []string {
 	out := []string{gooidc.ScopeOpenID}
 	seen := map[string]bool{gooidc.ScopeOpenID: true}
 	for _, s := range in {
+		s = strings.TrimSpace(s)
 		if s != "" && !seen[s] {
 			seen[s] = true
 			out = append(out, s)
 		}
+	}
+	if len(in) == 0 {
+		out = append(out, "email", "profile")
 	}
 	return out
 }
 
 // Ready reports whether discovery has succeeded.
 func (p *Provider) Ready() bool { return p.state.Load() != nil }
-
-// Wait blocks until the background discovery goroutine has exited: after
-// discovery succeeds, or once the context given to New is cancelled.
-func (p *Provider) Wait() { <-p.done }
 
 // AuthURL returns the IdP authorization URL for one sign-in attempt, with
 // the S256 PKCE challenge of verifier and the nonce. It returns
@@ -325,7 +426,7 @@ func (p *Provider) Exchange(ctx context.Context, code, verifier, nonce string) (
 	rawID, _ := tok.Extra("id_token").(string)
 	if rawID == "" {
 		p.idpError(OpExchange, KindInvalidResponse, "token response has no id_token", status)
-		return nil, &Error{Kind: obs.LoginOIDCToken, Op: OpExchange, Err: errors.New("token response has no id_token")}
+		return nil, &Error{Kind: KindToken, Op: OpExchange, Err: errors.New("token response has no id_token")}
 	}
 
 	idt, err := d.verifier.Verify(gooidc.ClientContext(ctx, p.client), rawID)
@@ -335,14 +436,14 @@ func (p *Provider) Exchange(ctx context.Context, code, verifier, nonce string) (
 		if errors.As(err, &exp) {
 			msg = "id token expired"
 		}
-		return nil, &Error{Kind: obs.LoginOIDCToken, Op: OpVerify, Err: err, msg: msg}
+		return nil, &Error{Kind: KindToken, Op: OpVerify, Err: err, msg: msg}
 	}
 	if nonce == "" || subtle.ConstantTimeCompare([]byte(idt.Nonce), []byte(nonce)) != 1 {
-		return nil, &Error{Kind: obs.LoginOIDCToken, Op: OpVerify, Err: errors.New("nonce mismatch")}
+		return nil, &Error{Kind: KindToken, Op: OpVerify, Err: errors.New("nonce mismatch")}
 	}
 	claims := map[string]any{}
 	if err := idt.Claims(&claims); err != nil {
-		return nil, &Error{Kind: obs.LoginOIDCToken, Op: OpVerify, Err: fmt.Errorf("decode claims: %w", err), msg: "id token claims do not decode"}
+		return nil, &Error{Kind: KindToken, Op: OpVerify, Err: fmt.Errorf("decode claims: %w", err), msg: "id token claims do not decode"}
 	}
 
 	if d.provider.UserInfoEndpoint() != "" {
@@ -378,9 +479,9 @@ func (p *Provider) Exchange(ctx context.Context, code, verifier, nonce string) (
 
 // userinfo fetches userinfo claims and checks they are for subject. A
 // failed call (network, HTTP status, undecodable claims) is an IdP failure,
-// Kind obs.LoginOIDCExchange, and refuses the sign-in: the required-claim
+// Kind KindExchange, and refuses the sign-in: the required-claim
 // gate may depend on userinfo claims. A subject mismatch is Kind
-// obs.LoginOIDCToken.
+// KindToken.
 func (p *Provider) userinfo(ctx context.Context, prov *gooidc.Provider, tok *oauth2.Token, subject string) (map[string]any, error) {
 	var status int
 	start := time.Now()
@@ -392,17 +493,17 @@ func (p *Provider) userinfo(ctx context.Context, prov *gooidc.Provider, tok *oau
 		// class and status.
 		msg := "userinfo request failed: " + kind
 		p.idpError(OpUserinfo, kind, msg, status)
-		return nil, &Error{Kind: obs.LoginOIDCExchange, Op: OpUserinfo, Err: err, msg: msg}
+		return nil, &Error{Kind: KindExchange, Op: OpUserinfo, Err: err, msg: msg}
 	}
 	if ui.Subject != subject {
 		const msg = "userinfo subject does not match the ID token"
 		p.idpError(OpUserinfo, KindInvalidResponse, msg, status)
-		return nil, &Error{Kind: obs.LoginOIDCToken, Op: OpUserinfo, Err: errors.New(msg)}
+		return nil, &Error{Kind: KindToken, Op: OpUserinfo, Err: errors.New(msg)}
 	}
 	out := map[string]any{}
 	if err := ui.Claims(&out); err != nil {
 		p.idpError(OpUserinfo, KindInvalidResponse, "userinfo claims do not decode", status)
-		return nil, &Error{Kind: obs.LoginOIDCExchange, Op: OpUserinfo, Err: fmt.Errorf("decode userinfo: %w", err), msg: "userinfo claims do not decode"}
+		return nil, &Error{Kind: KindExchange, Op: OpUserinfo, Err: fmt.Errorf("decode userinfo: %w", err), msg: "userinfo claims do not decode"}
 	}
 	return out, nil
 }
@@ -427,7 +528,7 @@ func (p *Provider) exchangeError(err error, status int) *Error {
 	}
 	kind := classify(status)
 	p.idpError(OpExchange, kind, text, status)
-	return &Error{Kind: obs.LoginOIDCExchange, Op: OpExchange, Err: errors.New(text)}
+	return &Error{Kind: KindExchange, Op: OpExchange, Err: errors.New(text)}
 }
 
 // idpError counts an IdP failure and logs oidc.idp_error.

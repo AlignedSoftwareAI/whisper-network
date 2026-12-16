@@ -347,7 +347,7 @@ func TestServerCmdOIDCFlags(t *testing.T) {
 	assert.Equal(t, "wn", cfg.OIDCClientID)
 	assert.Equal(t, "s3cret", cfg.OIDCClientSecret)
 	assert.Equal(t, "Example", cfg.OIDCName)
-	assert.Equal(t, []string{"openid", "email", "groups"}, cfg.OIDCScopes, "openid is added when missing")
+	assert.Equal(t, []string{"email", "groups"}, cfg.OIDCScopes, "passed as given; auth/oidc adds openid")
 	assert.Equal(t, []auth.ClaimRequirement{{Name: "groups", Value: "whisper-users"},
 		{Name: "email_verified", Value: "true"}}, cfg.OIDCRequire)
 	assert.True(t, cfg.OIDCAllowAnyUser)

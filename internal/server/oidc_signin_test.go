@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -12,7 +13,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/deweysasser/whisper-network/internal/api"
+	"github.com/deweysasser/whisper-network/internal/auth"
 	"github.com/deweysasser/whisper-network/internal/auth/oidc"
+	"github.com/deweysasser/whisper-network/internal/auth/oidc/oidctest"
+	"github.com/deweysasser/whisper-network/internal/obs"
 	"github.com/deweysasser/whisper-network/internal/store"
 )
 
@@ -154,6 +158,9 @@ func TestOIDCSignInDisabled(t *testing.T) {
 	again.Email = "changed@corp.example"
 	got, created, err := h.srv.Ops().OIDCSignIn(h.ctx, &again)
 	require.ErrorIs(t, err, ErrUserDisabled)
+	var refused *SignInRefused
+	require.ErrorAs(t, err, &refused)
+	assert.Equal(t, &SignInRefused{Outcome: obs.LoginDisabled, Username: "carol"}, refused)
 	assert.Nil(t, got)
 	assert.False(t, created)
 	assert.Empty(t, h.auditSince(mark))
@@ -219,6 +226,7 @@ func TestOIDCSignInUsernamesExhausted(t *testing.T) {
 	}
 	mark := h.auditMark()
 	u, created, err := h.srv.Ops().OIDCSignIn(h.ctx, oidcIdentity("sub-erin", "erin"))
+	require.ErrorIs(t, err, ErrNoFreeUsername)
 	require.ErrorIs(t, err, store.ErrConflict)
 	assert.NotErrorIs(t, err, ErrUserDisabled)
 	assert.Nil(t, u)
@@ -274,4 +282,152 @@ func TestOIDCSignInConcurrentFirst(t *testing.T) {
 		assert.Len(t, userCreates(h, mark), 1, "round %d: exactly one user.create", r)
 	}
 	assert.Contains(t, h.metricsText(), fmt.Sprintf("whisper_oidc_users_created_total %d", rounds))
+}
+
+func TestOIDCSignInRequiredClaims(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	ops := h.srv.Ops()
+	ops.OIDCRequire = []auth.ClaimRequirement{{Name: "groups", Value: "wn"}, {Name: "hd", Value: "corp.example"}}
+
+	// Unlinked, a claim missing: refused, the failed claim named, nothing
+	// created.
+	id := oidcIdentity("sub-gate", "gina")
+	mark := h.auditMark()
+	u, created, err := ops.OIDCSignIn(h.ctx, id)
+	var refused *SignInRefused
+	require.ErrorAs(t, err, &refused)
+	assert.Equal(t, &SignInRefused{Outcome: obs.LoginOIDCClaim, Claim: "hd"}, refused)
+	assert.NotErrorIs(t, err, ErrUserDisabled)
+	assert.Nil(t, u)
+	assert.False(t, created)
+	assert.Empty(t, h.auditSince(mark))
+	_, err = h.st.UserByUsername(h.ctx, "gina")
+	assert.ErrorIs(t, err, store.ErrNotFound)
+
+	// All claims hold: created.
+	id.Claims["hd"] = "corp.example"
+	u, created, err = ops.OIDCSignIn(h.ctx, id)
+	require.NoError(t, err)
+	require.True(t, created)
+	before, err := h.st.IdentityByUser(h.ctx, u.ID)
+	require.NoError(t, err)
+
+	// Linked, a claim missing: refused naming the user, identity untouched.
+	h.clk.Advance(time.Hour)
+	again := *id
+	again.Claims = map[string]any{"hd": "corp.example", "groups": []any{"other"}}
+	again.Email = "changed@corp.example"
+	_, _, err = ops.OIDCSignIn(h.ctx, &again)
+	require.ErrorAs(t, err, &refused)
+	assert.Equal(t, &SignInRefused{Outcome: obs.LoginOIDCClaim, Username: "gina", Claim: "groups"}, refused)
+	after, err := h.st.IdentityByUser(h.ctx, u.ID)
+	require.NoError(t, err)
+	assert.Equal(t, before, after, "a refused sign-in changes nothing")
+
+	// No requirements admit everyone (--oidc-allow-any-user).
+	ops.OIDCRequire = nil
+	_, _, err = ops.OIDCSignIn(h.ctx, &oidc.Identity{Issuer: testIssuer, Subject: "sub-any"})
+	require.NoError(t, err)
+}
+
+// oidcServer is a server on h's store with single sign-on against idp,
+// started (discovery running) and ready.
+func oidcServer(t *testing.T, h *harness, idp *oidctest.Fake) *Server {
+	t.Helper()
+	srv, _, _ := newServerOn(t, h, func(c *Config) {
+		c.PublicURL, c.OIDCIssuer, c.OIDCClientID, c.OIDCAllowAnyUser = "https://wn.example", idp.URL(), "wn", true
+	})
+	require.NoError(t, srv.Start(h.ctx))
+	require.Eventually(t, srv.OIDC().Ready, 5*time.Second, 10*time.Millisecond)
+	return srv
+}
+
+func TestOIDCAttemptLifecycle(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	idp := oidctest.New(t)
+	idp.SetClaims(map[string]any{"preferred_username": "olga"})
+
+	_, _, err := h.srv.BeginOIDC(h.ctx, "/ui/")
+	assert.ErrorIs(t, err, ErrOIDCNotConfigured)
+	_, err = h.srv.TakeOIDCAttempt(h.ctx, "x", "y")
+	assert.ErrorIs(t, err, ErrOIDCNotConfigured)
+
+	srv := oidcServer(t, h, idp)
+	cookie, authURL, err := srv.BeginOIDC(h.ctx, "/ui/queues")
+	require.NoError(t, err)
+	require.NotEmpty(t, cookie)
+	code, state := idp.Authorize(authURL)
+
+	for name, args := range map[string][2]string{
+		"no cookie":      {"", state},
+		"unknown cookie": {"not-an-attempt", state},
+	} {
+		_, err := srv.TakeOIDCAttempt(h.ctx, args[0], args[1])
+		assert.ErrorIs(t, err, ErrNoOIDCAttempt, name)
+	}
+	a, err := srv.TakeOIDCAttempt(h.ctx, cookie, state)
+	require.NoError(t, err)
+	assert.Equal(t, "/ui/queues", a.Next)
+	_, err = srv.TakeOIDCAttempt(h.ctx, cookie, state)
+	assert.ErrorIs(t, err, ErrNoOIDCAttempt, "single use")
+
+	u, created, err := srv.FinishOIDC(h.ctx, a, code)
+	require.NoError(t, err)
+	assert.True(t, created)
+	assert.Equal(t, "olga", u.Username)
+
+	// A wrong state uses the attempt up.
+	cookie, _, err = srv.BeginOIDC(h.ctx, "/ui/")
+	require.NoError(t, err)
+	_, err = srv.TakeOIDCAttempt(h.ctx, cookie, "forged")
+	assert.ErrorIs(t, err, ErrNoOIDCAttempt)
+	ok, err := h.st.OIDCLoginExists(h.ctx, auth.HashToken(cookie))
+	require.NoError(t, err)
+	assert.False(t, ok, "consumed")
+
+	// Expired.
+	cookie, authURL, err = srv.BeginOIDC(h.ctx, "/ui/")
+	require.NoError(t, err)
+	_, state = idp.Authorize(authURL)
+	h.clk.Advance(OIDCAttemptTTL)
+	_, err = srv.TakeOIDCAttempt(h.ctx, cookie, state)
+	assert.ErrorIs(t, err, ErrNoOIDCAttempt)
+}
+
+// TestTakeOIDCAttemptUnknownSkipsWriter: a callback whose cookie names no
+// attempt is answered from the reader pool, never waiting for the writer.
+func TestTakeOIDCAttemptUnknownSkipsWriter(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	srv := oidcServer(t, h, oidctest.New(t))
+	held, release := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- h.st.InTx(h.ctx, func(*store.Tx) error {
+			close(held)
+			<-release
+			return nil
+		})
+	}()
+	<-held
+	ctx, cancel := context.WithTimeout(h.ctx, 2*time.Second)
+	defer cancel()
+	_, err := srv.TakeOIDCAttempt(ctx, "not-an-attempt", "state")
+	close(release)
+	assert.ErrorIs(t, err, ErrNoOIDCAttempt, "answered while the writer is held")
+	require.NoError(t, <-done)
+}
+
+func TestBeginOIDCBeforeDiscovery(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	idp := oidctest.New(t)
+	srv, _, _ := newServerOn(t, h, func(c *Config) {
+		c.PublicURL, c.OIDCIssuer, c.OIDCClientID, c.OIDCAllowAnyUser = "https://wn.example", idp.URL(), "wn", true
+	})
+	require.True(t, srv.OIDCEnabled())
+	_, _, err := srv.BeginOIDC(h.ctx, "/ui/")
+	assert.ErrorIs(t, err, oidc.ErrUnavailable, "discovery starts with Start")
 }

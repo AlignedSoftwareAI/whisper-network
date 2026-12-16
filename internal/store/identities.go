@@ -16,6 +16,12 @@ var ErrIdentityExists = errors.New("store: identity already linked")
 
 // Identity links an IdP (issuer, subject) to a user. Email and Name are the
 // latest values from the IdP and are for display to administrators only.
+//
+// Invariant: a user has an identity row if and only if its password_hash is
+// empty. CreateSSOUser creates both together; nothing links an identity to
+// an existing user today. Any future link (or relink) must, in the same
+// transaction, blank the user's password hash and end its sessions, so no
+// account ever has two ways in.
 type Identity struct {
 	Issuer, Subject string
 	UserID          int64
@@ -151,28 +157,30 @@ func (s *Store) IdentitiesByUser(ctx context.Context) (map[int64]Identity, error
 	return out, rows.Err()
 }
 
-// UsernameTaken reports whether a user with this exact username exists.
-func (s *Store) UsernameTaken(ctx context.Context, name string) (bool, error) {
-	var one int
-	err := s.r.QueryRowContext(ctx, `SELECT 1 FROM users WHERE username = ?`, name).Scan(&one)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
+// UsernameBySubject returns the username linked to (issuer, subject), on
+// the reader pool, or ErrNotFound when the identity is not linked.
+func (s *Store) UsernameBySubject(ctx context.Context, issuer, subject string) (string, error) {
+	var name string
+	err := s.r.QueryRowContext(ctx, `
+		SELECT u.username FROM user_identities i JOIN users u ON u.id = i.user_id
+		WHERE i.issuer = ? AND i.subject = ?`, issuer, subject).Scan(&name)
 	if err != nil {
-		return false, fmt.Errorf("username taken: %w", err)
+		return "", notFound(err, "identity")
 	}
-	return true, nil
+	return name, nil
 }
 
-// HasSSOAdmin reports whether an identity-linked, non-disabled user holds
-// admin on '*'.
-func (s *Store) HasSSOAdmin(ctx context.Context) (bool, error) {
+// HasSSOAdmin reports whether a non-disabled user linked to an identity of
+// issuer holds admin on '*'. Users linked to another issuer cannot sign in
+// while issuer is the configured one, so they do not count.
+func (s *Store) HasSSOAdmin(ctx context.Context, issuer string) (bool, error) {
 	var one int
 	err := s.r.QueryRowContext(ctx, `
 		SELECT 1 FROM grants g
 		JOIN users u ON g.principal = 'user:' || u.id
 		JOIN user_identities i ON i.user_id = u.id
-		WHERE g.role = ? AND g.scope = '*' AND u.disabled_at IS NULL LIMIT 1`, string(api.RoleAdmin)).Scan(&one)
+		WHERE g.role = ? AND g.scope = '*' AND u.disabled_at IS NULL AND i.issuer = ? LIMIT 1`,
+		string(api.RoleAdmin), issuer).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -238,6 +246,21 @@ func (s *Store) CreateOIDCLogin(ctx context.Context, l OIDCLogin) error {
 		}
 		return nil
 	})
+}
+
+// OIDCLoginExists reports, on the reader pool, whether login state id
+// exists (expired or not). The callback checks it before TakeOIDCLogin so
+// a request with an unknown or no attempt never takes the write lock.
+func (s *Store) OIDCLoginExists(ctx context.Context, id string) (bool, error) {
+	var one int
+	err := s.r.QueryRowContext(ctx, `SELECT 1 FROM oidc_logins WHERE id = ?`, id).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("oidc login exists: %w", err)
+	}
+	return true, nil
 }
 
 // TakeOIDCLogin returns and deletes the login state, atomically (single

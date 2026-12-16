@@ -44,28 +44,35 @@ const (
 	// EventServerAuthConfig is the UI sign-in configuration at server start
 	// (info) and its warnings (warn).
 	EventServerAuthConfig Event = "server.auth_config"
+	// EventAuthError is a sign-in that failed on the server's side rather
+	// than being refused (error level; reason says what failed, e.g.
+	// username_exhausted). It is not a sign-in outcome and not counted in
+	// whisper_ui_logins_total.
+	EventAuthError Event = "auth.error"
 )
 
 // Event field names. They are flat (no nesting) and identical on server and
 // worker. Use these constants, never string literals, at call sites.
 const (
-	FieldEvent          = "event"
-	FieldMode           = "mode"
-	FieldJobID          = "job_id"
-	FieldTaskSeq        = "task_seq"
-	FieldTaskKind       = "task_kind"
-	FieldLeaseID        = "lease_id"
-	FieldQueue          = "queue"
-	FieldWeight         = "weight"
-	FieldWorkerID       = "worker_id"
-	FieldClientID       = "client_id"
-	FieldUser           = "user"
-	FieldModel          = "model"
-	FieldDurationMS     = "duration_ms"
-	FieldAudioSeconds   = "audio_s"
-	FieldBytes          = "bytes"
-	FieldOutcome        = "outcome"
-	FieldError          = "error"
+	FieldEvent        = "event"
+	FieldMode         = "mode"
+	FieldJobID        = "job_id"
+	FieldTaskSeq      = "task_seq"
+	FieldTaskKind     = "task_kind"
+	FieldLeaseID      = "lease_id"
+	FieldQueue        = "queue"
+	FieldWeight       = "weight"
+	FieldWorkerID     = "worker_id"
+	FieldClientID     = "client_id"
+	FieldUser         = "user"
+	FieldModel        = "model"
+	FieldDurationMS   = "duration_ms"
+	FieldAudioSeconds = "audio_s"
+	FieldBytes        = "bytes"
+	FieldOutcome      = "outcome"
+	FieldError        = "error"
+	// FieldMethod is the HTTP verb in access logs (http.request) and the
+	// sign-in method ("password" or "oidc") in auth.* events.
 	FieldMethod         = "method"
 	FieldRoute          = "route"
 	FieldStatus         = "status"
@@ -127,7 +134,21 @@ const (
 	FieldNewUser = "new_user"
 	// FieldIssuer is the configured OIDC issuer URL.
 	FieldIssuer = "issuer"
-	// FieldOp is the IdP operation (discovery, exchange, userinfo,
-	// authorize).
+	// FieldOp is the IdP operation: authorize, exchange or userinfo in
+	// oidc.idp_error (failed discovery is logged as oidc.provider).
 	FieldOp = "op"
+	// FieldClaim names the required claim a refused sign-in lacked (its
+	// name only, never its value).
+	FieldClaim = "claim"
+	// FieldSetting names the flag a server.auth_config warning is about.
+	FieldSetting = "setting"
+	// The server.auth_config fields: the OIDC issuer and client ID, the
+	// required claims' names, whether any user is allowed, and the UI's
+	// sign-in methods (a list: a "password_login" key would be a
+	// forbidden field).
+	FieldOIDCIssuer       = "oidc_issuer"
+	FieldOIDCClientID     = "oidc_client_id"
+	FieldOIDCRequire      = "oidc_require"
+	FieldOIDCAllowAnyUser = "oidc_allow_any_user"
+	FieldUILoginMethods   = "ui_login_methods"
 )

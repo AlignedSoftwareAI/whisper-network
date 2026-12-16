@@ -74,20 +74,32 @@ func setup(t *testing.T, f *oidctest.Fake, cfg Config, tune *tuning) *harness {
 	ctx, cancel := context.WithCancel(context.Background())
 	var p *Provider
 	if tune != nil {
-		p = newProvider(ctx, cfg, log, m, *tune)
+		p = newProvider(cfg, log, m, *tune)
 	} else {
-		p = New(ctx, cfg, log, m)
+		p = New(cfg, log, m)
 	}
+	done := discover(ctx, p)
 	t.Cleanup(func() {
 		cancel()
 		select {
-		case <-p.done:
+		case <-done:
 		case <-time.After(5 * time.Second):
 			t.Error("discovery goroutine did not stop after ctx cancel")
 		}
 		obstest.AssertClean(t, []byte(logs.String()))
 	})
 	return &harness{fake: f, p: p, m: m, logs: logs, ctx: ctx}
+}
+
+// discover runs p.Discover on its own goroutine and returns a channel
+// closed when it returns.
+func discover(ctx context.Context, p *Provider) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.Discover(ctx)
+	}()
+	return done
 }
 
 func ready(t *testing.T, f *oidctest.Fake) *harness {
@@ -178,16 +190,16 @@ func TestExchangeRejects(t *testing.T) {
 		idpErr  string // expected whisper_oidc_idp_errors_total series, if any
 		idpLogs bool
 	}{
-		{name: "wrong nonce", fake: func(f *oidctest.Fake) { f.SetNonceOverride("attacker-nonce") }, kind: obs.LoginOIDCToken},
-		{name: "wrong audience", fake: func(f *oidctest.Fake) { f.SetAudience("other-client") }, kind: obs.LoginOIDCToken},
-		{name: "expired token", fake: func(f *oidctest.Fake) { f.SetExpiry(-time.Minute) }, kind: obs.LoginOIDCToken},
+		{name: "wrong nonce", fake: func(f *oidctest.Fake) { f.SetNonceOverride("attacker-nonce") }, kind: KindToken},
+		{name: "wrong audience", fake: func(f *oidctest.Fake) { f.SetAudience("other-client") }, kind: KindToken},
+		{name: "expired token", fake: func(f *oidctest.Fake) { f.SetExpiry(-time.Minute) }, kind: KindToken},
 		{
 			name: "wrong PKCE verifier", flow: func(s *flowSecrets) { s.verifier = "a-different-verifier-value-0123456789" },
-			kind: obs.LoginOIDCExchange, idpErr: `whisper_oidc_idp_errors_total{op="exchange",kind="http_status"} 1`, idpLogs: true,
+			kind: KindExchange, idpErr: `whisper_oidc_idp_errors_total{op="exchange",kind="http_status"} 1`, idpLogs: true,
 		},
 		{
 			name: "unknown code", flow: func(s *flowSecrets) { s.code = "not-a-code-the-idp-issued" },
-			kind: obs.LoginOIDCExchange, idpErr: `whisper_oidc_idp_errors_total{op="exchange",kind="http_status"} 1`, idpLogs: true,
+			kind: KindExchange, idpErr: `whisper_oidc_idp_errors_total{op="exchange",kind="http_status"} 1`, idpLogs: true,
 		},
 	}
 	for _, tc := range cases {
@@ -314,11 +326,12 @@ func TestDiscoveryStopsOnCancel(t *testing.T) {
 	f.FailDiscovery(true)
 	logs := &syncBuffer{}
 	ctx, cancel := context.WithCancel(context.Background())
-	p := New(ctx, Config{Issuer: f.URL(), ClientID: testClientID, RedirectURL: testRedirect},
+	p := New(Config{Issuer: f.URL(), ClientID: testClientID, RedirectURL: testRedirect},
 		zerolog.New(logs), obs.NewMetrics(metrics.NewSet()))
+	done := discover(ctx, p)
 	cancel()
 	select {
-	case <-p.done:
+	case <-done:
 	case <-time.After(3 * time.Second):
 		t.Fatal("discovery goroutine still running after cancel")
 	}
@@ -353,6 +366,8 @@ func TestAuthURLHasPKCEAndNonce(t *testing.T) {
 func TestDefaultScopes(t *testing.T) {
 	assert.Equal(t, []string{"openid", "email", "profile"}, scopes(nil))
 	assert.Equal(t, []string{"openid", "email"}, scopes([]string{"email", "openid"}))
+	assert.Equal(t, []string{"openid", "email", "groups"}, scopes([]string{" email ", "", "openid", "email", "groups "}),
+		"trimmed, empty and repeated dropped")
 }
 
 func TestIdPErrorText(t *testing.T) {
@@ -376,7 +391,7 @@ func TestErrorTextHoldsNoClaimValues(t *testing.T) {
 	require.ErrorAs(t, err, &oe)
 	assert.NotContains(t, err.Error(), "audience-value-xyzzy")
 	assert.NotContains(t, err.Error(), f.URL())
-	assert.Equal(t, "oidc verify: oidc_token: id token verification failed", err.Error())
+	assert.Equal(t, "oidc verify: token: id token verification failed", err.Error())
 	// The underlying go-oidc error stays reachable for debugging.
 	require.NotNil(t, errors.Unwrap(err))
 	assert.Contains(t, errors.Unwrap(err).Error(), "audience")
@@ -385,7 +400,7 @@ func TestErrorTextHoldsNoClaimValues(t *testing.T) {
 	f2.SetExpiry(-time.Minute)
 	h2 := ready(t, f2)
 	_, err, _ = h2.login(t, nil)
-	assert.Equal(t, "oidc verify: oidc_token: id token expired", err.Error())
+	assert.Equal(t, "oidc verify: token: id token expired", err.Error())
 	var exp *gooidc.TokenExpiredError
 	assert.ErrorAs(t, err, &exp)
 
@@ -393,7 +408,7 @@ func TestErrorTextHoldsNoClaimValues(t *testing.T) {
 	f3.SetNonceOverride("other-nonce")
 	h3 := ready(t, f3)
 	_, err, _ = h3.login(t, nil)
-	assert.Equal(t, "oidc verify: oidc_token: nonce mismatch", err.Error())
+	assert.Equal(t, "oidc verify: token: nonce mismatch", err.Error())
 }
 
 func TestExchangeReplayedCode(t *testing.T) {
@@ -403,7 +418,7 @@ func TestExchangeReplayedCode(t *testing.T) {
 	_, err = h.p.Exchange(context.Background(), first.code, first.verifier, first.nonce)
 	var oe *Error
 	require.ErrorAs(t, err, &oe)
-	assert.Equal(t, obs.LoginOIDCExchange, oe.Kind)
+	assert.Equal(t, KindExchange, oe.Kind)
 	assert.Equal(t, OpExchange, oe.Op)
 	assertNoSecrets(t, h.logs.String(), first)
 }
@@ -431,7 +446,7 @@ func TestExchangeUserinfoSubjectMismatch(t *testing.T) {
 	assert.Nil(t, id)
 	var oe *Error
 	require.ErrorAs(t, err, &oe)
-	assert.Equal(t, obs.LoginOIDCToken, oe.Kind)
+	assert.Equal(t, KindToken, oe.Kind)
 	assert.Equal(t, OpUserinfo, oe.Op)
 	assert.NotContains(t, err.Error(), "someone-else-entirely")
 	assert.Contains(t, scrape(t, h.m), `whisper_oidc_idp_errors_total{op="userinfo",kind="invalid_response"} 1`)
@@ -448,7 +463,7 @@ func TestExchangeUserinfoHTTPFailure(t *testing.T) {
 	assert.Nil(t, id)
 	var oe *Error
 	require.ErrorAs(t, err, &oe)
-	assert.Equal(t, obs.LoginOIDCExchange, oe.Kind)
+	assert.Equal(t, KindExchange, oe.Kind)
 	assert.Equal(t, OpUserinfo, oe.Op)
 	assert.Contains(t, scrape(t, h.m), `whisper_oidc_idp_errors_total{op="userinfo",kind="http_status"} 1`)
 	logs := h.logs.String()

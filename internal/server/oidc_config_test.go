@@ -186,8 +186,19 @@ func TestStartupWarnings(t *testing.T) {
 	assert.NotContains(t, all, "secret-group-value", "claim values are never logged")
 	assert.NotContains(t, all, "s3cret-value", "the client secret is never logged")
 
+	// An admin linked to another issuer cannot sign in: still a warning.
 	sam := ssoUser(t, h, "sam")
 	require.NoError(t, h.st.AddGrant(h.ctx, sam.Principal(), api.RoleAdmin, "*", "test"))
+	_, logs, _ = newServerOn(t, h, func(c *Config) { oidcOn(c); c.DisablePasswordLogin = true })
+	assert.True(t, anyContains(warnings(t, logs), "--disable-password-login"), string(logs.Bytes()))
+
+	var pat *store.User
+	require.NoError(t, h.st.InTx(h.ctx, func(tx *store.Tx) error {
+		var err error
+		pat, err = tx.CreateSSOUser(h.ctx, "pat", store.Identity{Issuer: idp.URL(), Subject: "sub-pat"})
+		return err
+	}))
+	require.NoError(t, h.st.AddGrant(h.ctx, pat.Principal(), api.RoleAdmin, "*", "test"))
 	_, logs, _ = newServerOn(t, h, func(c *Config) { oidcOn(c); c.DisablePasswordLogin = true })
 	assert.False(t, anyContains(warnings(t, logs), "--disable-password-login"), string(logs.Bytes()))
 
@@ -203,6 +214,8 @@ func TestOIDCRedirectURL(t *testing.T) {
 	srv, _, _ := newServerOn(t, h, func(c *Config) {
 		c.PublicURL, c.OIDCIssuer, c.OIDCClientID, c.OIDCAllowAnyUser = "https://wn.example/", idp.URL(), "wn", true
 	})
+	require.False(t, srv.OIDC().Ready(), "New does not start discovery")
+	require.NoError(t, srv.Start(h.ctx))
 	require.Eventually(t, srv.OIDC().Ready, 5*time.Second, 10*time.Millisecond)
 	u, err := srv.OIDC().AuthURL("st", "nn", "verifier-verifier-verifier-verifier-verifier")
 	require.NoError(t, err)

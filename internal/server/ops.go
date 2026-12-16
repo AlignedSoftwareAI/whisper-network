@@ -62,6 +62,10 @@ type Ops struct {
 	// creates an account (the server counts
 	// whisper_oidc_users_created_total).
 	OIDCUserCreated func()
+	// OIDCRequire are the claims every single sign-on must carry
+	// (Config.OIDCRequire); OIDCSignIn checks them first. None admits
+	// everyone.
+	OIDCRequire []auth.ClaimRequirement
 	// Now, if set, is the clock for timestamps Ops passes to the store;
 	// nil means time.Now.
 	Now func() time.Time
