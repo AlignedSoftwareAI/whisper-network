@@ -1,6 +1,6 @@
 # OIDC single sign-on for the UI
 
-Issue: #115. Status: design, awaiting approval. Reviewed by a builder check; its open questions are answered here.
+Issue: #115. Status: implemented. Reviewed by a builder check; its open questions are answered here. Updated after implementation to match what shipped (startup log, reaper count, `auth.login`, the password-off gate, audit bounding, `whisper_users` refresh).
 
 ## Intent
 
@@ -141,7 +141,10 @@ never by relying on `VerifyPassword` failing.
 2. **`GET /ui/oidc/callback?code&state`** Look up and **delete** the row from
    the `wn_oidc` cookie (single use); clear the cookie. Require the row to be
    unexpired and `state` to match (constant-time). An `error` parameter from
-   the IdP is shown as a generic failure. Exchange the code with the
+   the IdP is shown as a generic failure, but only after the attempt
+   checks: a forged `?error=` without a valid attempt is treated as an
+   expired attempt (`oidc_state`), and an IdP error redirect that omits
+   `state` (non-conforming) likewise shows the "expired" page. Exchange the code with the
    verifier; verify the ID token with go-oidc (issuer, audience = client ID,
    expiry, signature) and check `nonce`.
 3. Check every `--oidc-require` against the ID-token claims, falling back to
@@ -151,7 +154,8 @@ never by relying on `VerifyPassword` failing.
    - Not linked → create the user (empty hash, `must_change_password = 0`,
      no grants), insert the identity, audit `user.create`.
 5. Start the session through the existing `StartSession` path (rotation,
-   CSRF, TTL, `auth.login`). Update `last_login_at`, `email` (only when
+   CSRF, TTL, `auth.login`), passing `LoginInfo{Method: oidc, NewUser}`;
+   password sign-in passes `LoginInfo{Method: password}`. Update `last_login_at`, `email` (only when
    `email_verified` is true, else NULL) and `name`. Redirect to `safeNext(next)`.
 
 ### Usernames
@@ -164,15 +168,23 @@ is fixed at creation; later IdP changes do not rename it.
 
 ### Password paths for OIDC users
 
-- `/ui/password` is not offered (redirect to the dashboard); the
-  must-change-password gate cannot apply since the flag is 0.
-- `admin reset-password` and the UI equivalent refuse an OIDC-linked user
-  (`409`, "signs in with SSO"), so no account has two ways in.
+- `/ui/password` is not offered (redirect to the dashboard) to SSO users,
+  nor to anyone while password sign-in is off; the must-change-password
+  gate cannot apply to SSO users since the flag is 0.
+- `Ops.ResetPassword` (`admin reset-password`; the UI has no reset) refuses
+  an OIDC-linked user (`store.ErrConflict`, `409` over HTTP, "user signs in
+  with SSO"; the CLI exits non-zero), so no account has two ways in.
 
 ### `--disable-password-login`
 
-- The login page shows only the SSO button; `POST /ui/login` returns `403`
-  and audits `auth.login_failed` with reason `password_login_disabled`.
+- Enforced in the server and the UI. `StartSession` refuses a password
+  session (`ErrPasswordLoginDisabled`). The login page shows only the SSO
+  button; `POST /ui/login` refuses **first**, before the rate limiter's
+  verdict or any password check, with an identical `403` regardless of the
+  credentials (no password oracle), counted and logged with reason
+  `password_login_disabled`. It is audited as `auth.login_failed` only
+  while the per-IP sign-in limiter allows the attempt, so a flood cannot
+  fill the audit table.
 - Existing password users' sessions keep working until they expire.
 - The offline `admin` CLI is unaffected (recovery path), and `admin
   create-user` still works (it prints a note that password sign-in is off).
@@ -191,8 +203,8 @@ break the rule that the IdP never revives a disabled user.
 
 Accepted and documented (README): the gate is checked only at sign-in, so a
 person removed from the required group keeps an existing session until it
-expires (`--session-ttl`, default 12h). To cut access at once, an admin
-disables the user, which ends their sessions.
+expires (`--session-ttl`, default 12h). To cut access now, an admin
+disables the user, which ends their sessions at once.
 
 ### Audit
 
@@ -201,7 +213,7 @@ disables the user, which ends their sessions.
 | `user.create` | First OIDC sign-in | actor `user:<new>`; details `{via:"oidc", issuer}` (never the subject's other claims) |
 | `user.enable` | Admin re-enables a user | the admin, or `admin-cli` |
 | `auth.login` | Session starts | existing; add `method: "password"|"oidc"` |
-| `auth.login_failed` | Refused | existing; reasons add `oidc_state`, `oidc_token`, `oidc_claim`, `disabled`, `password_login_disabled`. Target names the user only when the identity is linked. |
+| `auth.login_failed` | Refused | existing; reasons add `oidc_unavailable`, `oidc_idp_error`, `oidc_exchange`, `oidc_token`, `oidc_claim`, `disabled`, `password_login_disabled`. Target names the user only when the identity is linked. **Bounded:** callback refusals are audited only when a valid sign-in attempt was consumed; cookieless, unknown, expired and state-mismatch callbacks (`oidc_state`) are logged and counted but not audited; `password_login_disabled` is audited only within the per-IP sign-in limiter; `rate_limited` is not audited (as for passwords). |
 
 Tokens, codes and claim values are never audited or logged.
 
@@ -220,7 +232,7 @@ subject, issuer path or email as a label).
 | `whisper_oidc_idp_seconds` | histogram | `op` (`discovery`, `exchange`, `userinfo`) | IdP latency, separate from our own handler time. |
 | `whisper_oidc_idp_errors_total` | counter | `op`, `kind` (`network`, `http_status`, `invalid_response`) | IdP failures without parsing logs. |
 | `whisper_oidc_provider_ready` | gauge | — | 0 until discovery succeeds, then 1. Alert when 0 for more than a few minutes. |
-| `whisper_users` | gauge | `method` (`password`, `oidc`), `state` (`active`, `disabled`) | Updated at startup and on create, disable and enable. |
+| `whisper_users` | gauge | `method` (`password`, `oidc`), `state` (`active`, `disabled`) | Updated at startup, on create, disable and enable through the server, and at the periodic stats refresh: users the offline admin CLI creates appear then. |
 
 JWKS refreshes happen inside go-oidc and are not separately counted; a
 key-rotation problem shows up as `outcome="oidc_token"`.
@@ -229,13 +241,13 @@ key-rotation problem shows up as `outcome="oidc_token"`.
 
 | Event | Level | Fields | When |
 |---|---|---|---|
-| `auth.login` (new) | info | `method`, `user`, `remote`, `new_user` (bool, oidc) | A UI session starts. |
+| `auth.login` (new) | info | `method`, `user`, `remote`, `new_user` (bool, oidc only) | A UI session starts (logged by `StartSession` from its `LoginInfo`). |
 | `auth.denied` (existing) | warn | `method`, `reason` (the outcome values above), `remote`, `user` only when the identity is linked or the username exists | Any refused sign-in. Replaces the existing un-reasoned denial log on the login path. |
 | `oidc.provider` (new) | info on success, warn on each failed attempt, error after 5 minutes of failures | `issuer`, `outcome`, `error`, `attempt`, `duration_ms` | Discovery at startup and its retries. |
 | `oidc.idp_error` (new) | warn | `op`, `error` (IdP `error` code, plus `error_description` cut to 200 characters), `status` | The IdP returned an error on the redirect, token or userinfo call. |
-| `admin.change` (existing) | info | as today | `user.create` via OIDC and `user.enable`, alongside their audit entries. |
-| `reaper.run` (existing) | info | add `oidc_logins` count | Expired sign-in attempts deleted. |
-| startup config (existing server start log) | info / warn | `oidc_issuer`, `oidc_client_id`, `oidc_require` (claim names only), `password_login` (bool) | Warn on `--oidc-allow-any-user`, and on password sign-in disabled with no SSO admin. |
+| `admin.change` (existing) | info | as today | `user.create` via OIDC (self-signup; existing `Ops.commit` behaviour) and `user.enable`, alongside their audit entries. |
+| `reaper.run` (existing) | debug (unchanged) | add `oidc_logins_deleted` count | Expired sign-in attempts deleted. |
+| `server.auth_config` (new) | info / warn | `oidc_issuer`, `oidc_client_id`, `oidc_require` (claim names only), `oidc_allow_any_user`, `ui_login_methods` (list: `password`, `oidc`); warnings carry `setting` | At start with `--oidc-issuer`. Warn on `--oidc-allow-any-user`, and on password sign-in disabled with no SSO admin. The method list replaces a `password_login` bool: log hygiene (`obs.IsForbiddenField`) forbids keys containing "password". |
 
 **Never logged, audited or used as a label:** client secret, authorization
 code, ID/access tokens, state, nonce, PKCE verifier, the `wn_oidc` cookie,

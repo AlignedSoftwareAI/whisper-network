@@ -233,9 +233,22 @@ CREATE TABLE queues (
 
 CREATE TABLE users (
   id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL,
-  password_hash TEXT NOT NULL,            -- argon2id
+  password_hash TEXT NOT NULL,            -- argon2id; '' for a single sign-on user (§5.1)
   must_change_password INTEGER NOT NULL DEFAULT 0,
   disabled_at INTEGER, created_at INTEGER NOT NULL);
+
+CREATE TABLE user_identities (            -- single sign-on links (§5.1); migration 0013
+  issuer TEXT NOT NULL, subject TEXT NOT NULL,
+  user_id INTEGER NOT NULL UNIQUE REFERENCES users ON DELETE CASCADE,
+  email TEXT, name TEXT,                  -- latest from the IdP, refreshed each sign-in (email only if verified); shown to admins only
+  created_at INTEGER NOT NULL, last_login_at INTEGER,
+  PRIMARY KEY (issuer, subject));
+
+CREATE TABLE oidc_logins (                -- in-flight single sign-on attempts, single use, 10 min
+  id TEXT PRIMARY KEY,                    -- sha256 of the wn_oidc cookie value
+  state TEXT NOT NULL, nonce TEXT NOT NULL, verifier TEXT NOT NULL,  -- PKCE verifier
+  next TEXT NOT NULL, expires_at INTEGER NOT NULL);
+CREATE INDEX oidc_logins_expires ON oidc_logins (expires_at);
 
 CREATE TABLE sessions (
   id TEXT PRIMARY KEY,                    -- sha256 of cookie value
@@ -383,9 +396,14 @@ Notes:
 | Principal | Credential | Transport |
 |---|---|---|
 | User | username + password, then a session cookie (`HttpOnly`, `Secure`, `SameSite=Lax`) plus a CSRF token on mutating forms | `/ui` |
+| User (SSO) | OpenID Connect sign-in at the configured IdP (authorization code + PKCE), then the same session cookie and CSRF token | `/ui` |
 | Client | `Authorization: Bearer wnc_<base62>` | API |
 | Worker | `Authorization: Bearer wnw_<base62>` | API |
 
+- **Single sign-on** (`--oidc-issuer`, §11.1) is for the UI only; clients and workers keep their bearer tokens. `GET /ui/oidc/start` (rate limited per IP with password sign-in) stores the attempt's state, nonce, PKCE verifier and return path in `oidc_logins` under the sha256 of a random `wn_oidc` cookie (`HttpOnly`, `SameSite=Lax`, `Secure` per the session cookie, `Path=/ui/oidc`, 10 min) and redirects to the IdP. `GET /ui/oidc/callback` (the redirect URL registered at the IdP is `<--public-url>/ui/oidc/callback`) takes and deletes that row whatever the outcome, requires it unexpired and `state` equal (constant time), redeems the code with the verifier, verifies the ID token with go-oidc (issuer, audience, expiry, signature, nonce), then checks every `--oidc-require` against the ID-token claims, falling back to userinfo for names the token lacks. IdP calls use a 10 s timeout. Discovery runs in the background with backoff, so the server starts while the IdP is down; until it succeeds `/ui/oidc/start` answers 503 "unavailable".
+- **Accounts are found only by (issuer, subject)**, never by username or email, so an IdP identity cannot take over an existing account. The first sign-in creates a user with no password (`password_hash = ''`, `must_change_password = 0`) and **no grants**; an admin grants roles as for anyone. Its username comes from `preferred_username`, else the email's local part, else `oidc-<8 hex of sha256(subject)>`, lowercased to the queue-name grammar and suffixed `-2`, `-3`, … when taken; it never changes afterwards. Password sign-in refuses an empty hash explicitly (after the timing-equalizing dummy verify), and a password reset (`Ops.ResetPassword`, used by `admin reset-password`) refuses an SSO user (`store.ErrConflict`, `409` over HTTP: "user signs in with SSO"); `/ui/password` is not offered to SSO users, nor to anyone while password sign-in is off. **The IdP never revives a disabled user**: only `user.enable` by an admin does (Users page **Enable**, or `admin enable-user`; it applies to password users too). Sessions start through the same `StartSession` as password sign-in (rotation, CSRF, `--session-ttl`, `auth.login`).
+- **The gate is checked only at sign-in.** Someone removed from the required group at the IdP keeps an existing session until it expires (`--session-ttl`, 12 h by default); disabling the user ends their sessions at once.
+- **`--disable-password-login`** (needs `--oidc-issuer`) makes the UI SSO-only. `POST /ui/login` refuses first, before looking at the credentials, with the same `403` for any username and password, so it is no password oracle; `StartSession` also refuses a password session, as a backstop. Existing sessions run to expiry. The offline `admin` command is unaffected and is the recovery path. At startup the server warns if no SSO-linked user holds `admin`.
 - The prefixes let secret scanners recognize leaked tokens. Tokens are 256-bit random values stored as sha256. That is enough for high-entropy secrets; argon2 is only needed for passwords.
 - A token is shown exactly once, at creation.
 - A user may also call the API with a session, so the UI and API share handlers. While the user's `must_change_password` is set (an administrator chose or generated the password), every API route refuses the session with `403` `password-change-required`; the UI handles the change itself. Creating a session re-checks, in the same transaction, that the password hash the login verified is still current and the user is not disabled, so a reset or disable that lands mid-login wins. A self-service password change does the same: the new password is set only if the hash the current password was checked against is still current and the user is not disabled, so an administrator's reset or disable that lands between the check and the change is not overwritten.
@@ -433,10 +451,12 @@ Every change to authorization or to stored state that a person, client or worker
 |---|---|---|
 | `grant.add` / `grant.remove` | A grant is given or taken away | the granting principal |
 | `client.create` / `client.revoke` | An API client is created or its token revoked | the acting principal |
-| `user.create` / `user.disable` / `user.reset_password` | An administrator manages a UI user | the acting principal |
+| `user.create` / `user.disable` / `user.reset_password` | An administrator manages a UI user (`reset_password` is refused for SSO users) | the acting principal |
+| `user.create` (SSO) | A first single sign-on creates the account; details `{via: "oidc", issuer}`, never the subject or other claims | the new user |
+| `user.enable` | An administrator re-enables a disabled user (password or SSO) | the acting principal, or `admin-cli` |
 | `user.change_password` | A user changes their own password (all their sessions end) | the user |
-| `auth.login` / `auth.logout` | A UI session starts (including the rotation after a password change) or ends | the user |
-| `auth.login_failed` | A sign-in is refused. The target names the user only if the username exists, so a password typed into the username field is never stored | `anonymous` |
+| `auth.login` / `auth.logout` | A UI session starts (including the rotation after a password change) or ends. `auth.login` details carry `ip` and `method` (`password` or `oidc`) | the user |
+| `auth.login_failed` | A sign-in is refused; details `ip`, `reason`, `known_user`. Reasons: `bad_credentials`, `password_login_disabled`, and for SSO `oidc_unavailable`, `oidc_idp_error`, `oidc_exchange`, `oidc_token`, `oidc_claim`, `disabled`. The target names the user only if the username exists (for SSO: only if the identity is already linked), so a password typed into the username field is never stored. **Bounded:** refusals anyone can send without passing a limiter are logged and counted (§10) but not audited, so they cannot flood the table: `rate_limited` (as for passwords; `busy` is likewise only counted); SSO callbacks that did not consume a valid attempt (no or unknown `wn_oidc` cookie, expired, `state` mismatch: reason `oidc_state`; a forged `?error=` without the attempt is one of these, as is an IdP error redirect that omits `state`); and `password_login_disabled` beyond the per-IP sign-in limiter | `anonymous` |
 | `session.expire` | The reaper deletes expired sessions (one entry with the count) | `system` |
 | `queue.create` / `queue.patch` / `queue.rename` | A queue is created or changed | the acting principal |
 | `worker.register` | A worker registers (`POST /worker`) | the worker |
@@ -453,7 +473,7 @@ Every change to authorization or to stored state that a person, client or worker
 | `job.retry` | A failed job is retried (§4.2); the detail carries the `previous_error` | the retrying principal |
 | `job.bulk_retry` / `job.bulk_delete` | A bulk action ran (§6.1), one summary entry on the queue with the outcome counts and the filter; each changed job also has its own `job.retry` / `job.delete` | the acting principal |
 
-Audit details never contain secrets or requester content: no passwords, tokens, prompts or metadata.
+Audit details never contain secrets or requester content: no passwords, tokens, prompts or metadata. For single sign-on also never the client secret, code, ID or access token, state, nonce, PKCE verifier, `wn_oidc` cookie, subject or claim values (the derived username excepted).
 
 **Not audited: the task and lease lifecycle.** Claims, heartbeats, result uploads, task completion and failure, lease expiry and release, and transcript download counts are recorded in the structured logs (§10.1: `task.leased`, `task.done`, `task.failed`, `lease.expired`, …) and the metrics (§10.2), not in the audit table. This is deliberate. They are high-volume machine events, one per task per attempt and one per heartbeat, that would bury the audit log and grow it without bound. The audit table is for decisions: changes made by people, clients or workers to authorization and stored state, security-relevant events (sign-ins, refused sign-ins), and the system's own retention and pruning actions. What those machine events can affect is bounded by audited decisions (who may submit, which worker may process which queue), and lease cancellations caused by an audited change are counted in that change's audit entry (`grant.remove`, `worker.reject`).
 
@@ -615,7 +635,8 @@ The server validates the result: segment times must be monotonic, within the tas
 - **Pending work.** For those who see all of a queue's jobs, the queue page summarizes its pending tasks: the count by kind, the audio still to transcribe, the longest wait, and a table by kind, model and weight class with **why they are waiting**; it shows how many workers are eligible (active, seen in the last 3 minutes, holding `process` on the queue) and their slots in use, with a warning when none is. Each job row counts pending, leased and failed tasks and, when tasks are pending with none leased, how long they have waited. A task's wait is measured from `tasks.pending_since`, set when it is created and whenever it goes back to pending (a requeued lease, a job retry). The reasons are best effort, judged in memory against the queue's eligible workers the way a claim would offer the task: no eligible worker; none offering the job's model; prepare needing a worker at the minimum sandbox level; every able worker already failed it (retry elsewhere, §8.2); every able worker's slots busy; hosts deferring for load. None means it is waiting its turn. Reasons never name a worker.
 - **Jobs**: filters, detail view (finished tasks; each running task's worker, lease age, last heartbeat and attempt; and every pending, failed or cancelled task with how long it has waited, its attempts, its last failure and the worker it failed on, and why it is waiting), delete, transcript download; for a failed job, **Retry** (§4.2) while its media is kept and "files kept until …"; for a job that is not done, the partial transcript (§8.4) to those who may read it.
 - **Fetch** (`/ui/fetch`, admin): the fetch policies (list, add, edit, delete; invalid rows are flagged with their reason and repaired or deleted here), the active cooldowns per (egress group, site) with manual set and clear, and the downloaders. Handlers sit on the admin API above. The Workers page shows a worker's kind and its egress group; the Queues grant screens offer `submit_url` and `fetch`; job pages show the `fetching` state.
-- **Users and clients**: create, disable, grant roles, mint tokens (shown once).
+- **Sign in**: the password form and, with `--oidc-issuer`, a "Sign in with <`--oidc-name`>" link to `/ui/oidc/start` carrying `next`; with `--disable-password-login`, the link alone.
+- **Users and clients**: create, disable, **enable** (disabled users), grant roles, mint tokens (shown once). A Sign-in column shows `password` or `SSO`; for SSO users, the IdP's verified email and display name and the last SSO sign-in, so an admin can tell `dewey` from `dewey-2` before granting.
 - **Audit log**: every approval, grant, weight change, deletion and token mint.
 - **Names and links.** Workers, jobs and API clients are shown by name wherever they appear (tables, the audit log's actors and targets, grant lists, failure reasons), with a short id after the name and the full id in a tooltip, linked to their page: a worker by its description, else its hostname (`tc-3 (54990ea1…2f33)`); a job by its label, else its source, else only its short id (labels over 60 characters are cut, the full label in the tooltip); a client by its name, marked "(revoked)" if it is. One template (`ref`) renders them all, and each page resolves its ids in one query per kind. Visibility follows §5.3: a worker is named only to those who may see who processes the job (elsewhere, those who may list it), others read "a worker"; a job's label and link only to those who may see the job (others get its short id, unlinked); a client's name only to client admins (others read "a client"), except as a job's submitter: every viewer of the job sees the submitting client's name, as in the API's `submitted_by`, linked only for client admins. A pruned worker shows its id, unlinked, "(removed)"; a deleted job "(deleted)". A client's page shows its details (created by and when, last use, revocation, roles), its permissions while it is not revoked, and its recent audit activity.
 - **Column, field and tile help.** Every table column, every field of a details list (a job's, worker's, queue's or client's facts, a worker's statistics) and every dashboard tile explains itself: its label carries the help as a tooltip and an ⓘ button (keyboard-focusable, `aria-describedby` the help text) that toggles the same text as a popover through `/ui/static/ui.js`, so it works on touch screens and with screen readers; some link to the section of this document that explains more. The text lives in one map (`internal/ui/colhelp.go`) used through the `th`, `dt` and `tile-label` templates, which share one ⓘ partial; a label without help fails to render, a test walks every page's headers, terms and tiles, and another checks the templates themselves so a field shown only in a rare state is covered too. State badges carry their meaning as a tooltip.
@@ -883,6 +904,7 @@ If the tasks ran on different whisper.cpp versions, the header lists all of them
 | Rejected workers | 30 d after rejection, with their grants and work counters (§4.3); the `worker.prune` audit entry keeps the final counters of a worker that did any work. Until then the worker's token gets a "rejected" answer telling it to exit; afterwards the token is simply unknown. A `worker_admin` may delete a rejected worker sooner (`DELETE /admin/workers/{id}`, or the UI), with the same effect, audited as `worker.delete` | `WHISPER_REJECTED_WORKER_RETENTION` |
 | Tasks that failed and wait for another worker | failed (with their job) after `retry_wait_limit` (default 24 h) pending with no worker taking them (§8.2) | `WHISPER_RETRY_WAIT_LIMIT` |
 | Fleet throughput buckets (`throughput`, §4.3) | 24 h (the dashboard reads the last hour) | — |
+| Single sign-on attempts (`oidc_logins`) | at expiry (10 min after start; a callback deletes its row at once), by the session reaper, not audited (they hold no decisions) | — |
 | Ended leases | 30 d (debugging); never while their task is still pending or leased, since they record which workers failed it (§8.2) | — |
 | Orphan `.part` files | on startup and daily | — |
 
@@ -983,9 +1005,13 @@ Every line also carries `service="whisper-network"`, `mode` (`server`/`worker`),
 | `worker.registered` / `.approved` / `.paused` / `.resumed` / `.rejected` | info | server | `worker_id`, `hostname`, `actor`, `queues` |
 | `worker.auto_paused` | warn | server | `worker_id`, `actor` (`system`), `reason`, `failures`, `jobs`, and the `lease_id` / `job_id` of the failure that tripped it (§4.2) |
 | `worker.sandbox` | info / warn | worker | `sandbox_level`, `landlock_abi` |
-| `auth.denied` | warn | server | `principal`, `route`, `reason` |
-| `admin.change` | info | server | `actor`, `action`, `target` (mirrors the audit table) |
-| `reaper.run` | debug | server | counts per action |
+| `auth.denied` | warn | server | `principal`, `route`, `reason`; a refused UI sign-in carries `method` (`password`, `oidc`), `reason` (a `whisper_ui_logins_total` outcome), `remote`, `route`, `user` only when the account is known, and for `oidc_claim` the failed claim's name (`claim`), never its value |
+| `auth.login` | info | server | `method`, `user`, `remote`, and `new_user` (bool) for `oidc`: a UI session started (through `StartSession` with the sign-in method) |
+| `oidc.provider` | info / warn / error | server | `issuer`, `outcome`, `error`, `attempt`, `duration_ms`: OIDC discovery; info on success, warn per failed attempt, error once failures have lasted 5 minutes |
+| `oidc.idp_error` | warn | server | `op` (`authorize`, `exchange`, `userinfo`), `error` (the IdP's error code and `error_description` cut to 200 characters), `status` |
+| `server.auth_config` | info / warn | server | At start with `--oidc-issuer`: `oidc_issuer`, `oidc_client_id`, `oidc_require` (claim names only), `oidc_allow_any_user`, `ui_login_methods` (`password`, `oidc`; a list, since keys containing "password" are forbidden by `obs.IsForbiddenField`). Warn (`setting`) on `--oidc-allow-any-user`, and on `--disable-password-login` with no SSO-linked admin |
+| `admin.change` | info | server | `actor`, `action`, `target` (mirrors the audit table, including an SSO first sign-in's `user.create` and `user.enable`) |
+| `reaper.run` | debug | server | counts per action (`oidc_logins_deleted` among them) |
 | `fetch.submitted` | info | server | `job_id`, `queue`, `site` |
 | `fetch.done` | info | server | `lease_id`, `job_id`, `worker_id`, `site`, `egress_key`, `fetch_method` (`yt-dlp` / `http`), `bytes`, `original_type`, `fast_path`, `duration_ms` |
 | `fetch.rate_limited` | warn | server | `lease_id`, `job_id`, `worker_id`, `site`, `egress_key` |
@@ -993,7 +1019,7 @@ Every line also carries `service="whisper-network"`, `mode` (`server`/`worker`),
 
 Unnamed downloader and fetch messages carry: `policy_keys` (server: invalid fetch policy rows, logged when the set changes); `yt_dlp_version`, `egress_group`, `egress_ip_known` (downloader registration); `proxy_port` (egress proxy started); `error_class` (`refused`, `dns`, `timeout`, `status`, `body`, `other`: a failed egress probe); `yt_dlp_outcome` (`ok`, `unsupported`, `rate_limited`, `permanent`, `transient`: a finished yt-dlp run).
 
-**Never logged:** tokens, passwords, cookies, `Authorization` headers, prompt text, transcript text, or the contents of `metadata` (which carries requester names). Their lengths may be logged. `source` URLs of uploads are logged, because they are the redo key and are not secret. **A URL job's URL is never logged** (it defaults into `source` and is job content that can carry credentials in its query string): the worker, the server, the audit log and metric labels carry the **site key** instead, and fetch and URL-job events carry no `source` or URL field at all (the `job.created` event for a URL job omits `source`, which defaults to the URL). The `obs.IsForbiddenField` rules apply to every new field name. The exception is a failed fetch: its `task.failed` event carries the worker's reason and `stderr_tail` in full (§4.2), which may quote the URL.
+**Never logged:** tokens, passwords, cookies, `Authorization` headers, the OIDC client secret, code, state, nonce, PKCE verifier, subject and claim values (other than the derived username), prompt text, transcript text, or the contents of `metadata` (which carries requester names). Their lengths may be logged. `source` URLs of uploads are logged, because they are the redo key and are not secret. **A URL job's URL is never logged** (it defaults into `source` and is job content that can carry credentials in its query string): the worker, the server, the audit log and metric labels carry the **site key** instead, and fetch and URL-job events carry no `source` or URL field at all (the `job.created` event for a URL job omits `source`, which defaults to the URL). The `obs.IsForbiddenField` rules apply to every new field name. The exception is a failed fetch: its `task.failed` event carries the worker's reason and `stderr_tail` in full (§4.2), which may quote the URL.
 
 **Shipping.** stdout only, and a collector ships it. That might be vlagent, Vector, Fluent Bit or the Docker log driver; it sets `_stream_fields`. Workers on ad-hoc machines may have no collector at all. That is acceptable, because everything about a task that matters fleet-wide is already logged by the server: lease events, results, and failures with the stderr tail. Direct push from the binary (`--log-push-url`) is deferred until a fleet machine actually needs it.
 
@@ -1067,6 +1093,12 @@ It was chosen over `prometheus/client_golang` because push is native, and it is 
 | `whisper_fetch_cooldowns` | gauge | — | (egress, site) cooldowns in force |
 | `whisper_fetch_blocked_tasks` | gauge | — | Pending fetch tasks pacing holds back from every active downloader |
 | `whisper_fetch_invalid_policies` | gauge | — | Fetch policy rows that do not validate (they block their sites, §8.6) |
+| `whisper_ui_logins_total` | counter | `method` (`password`, `oidc`), `outcome` (`ok`, `bad_credentials`, `disabled`, `rate_limited`, `busy`, `password_login_disabled`, `oidc_unavailable`, `oidc_idp_error`, `oidc_state`, `oidc_exchange`, `oidc_token`, `oidc_claim`) | UI sign-ins by cause. A rise in `oidc_state` or `oidc_token` is an attack or misconfiguration (a JWKS rotation problem shows as `oidc_token`); `oidc_claim` is people outside the gate |
+| `whisper_oidc_users_created_total` | counter | — | Accounts created by first sign-ins; watch it under `--oidc-allow-any-user` |
+| `whisper_oidc_idp_seconds` | histogram | `op` (`discovery`, `exchange`, `userinfo`) | IdP latency, apart from our own handler time |
+| `whisper_oidc_idp_errors_total` | counter | `op`, `kind` (`network`, `http_status`, `invalid_response`) | IdP failures |
+| `whisper_oidc_provider_ready` | gauge | — | Present only with `--oidc-issuer`: 0 until discovery succeeds, then 1. Alert when 0 for more than a few minutes |
+| `whisper_users` | gauge | `method` (`password`, `oidc`), `state` (`active`, `disabled`) | Set at startup, on each create, disable and enable through the server, and on the periodic stats refresh, which is when users the offline `admin` command creates appear |
 | `go_*`, `process_*` | — | — | From the library |
 
 **Suggested alerts** (vmalert / Prometheus rules, shipped as `deploy/alerts.yml`)
@@ -1137,6 +1169,13 @@ Every flag has an env var equivalent (`WHISPER_*`). There is no config file in v
 | `--min-transfer-rate` | 64 KiB | Slowest accepted upload or download rate per second; sizes the deadlines of large transfers, and a streaming upload must sustain it over every sliding window of max(`--read-timeout`, 30s) (§6.1) |
 | `--password-memory-budget` | 512 MiB | Memory for concurrent argon2id hashing, which bounds parallel logins and password changes; beyond it requests wait, then get 503 with `Retry-After` |
 | `--admin-password` | random | Used only on first start |
+| `--oidc-issuer` | unset | OpenID Connect issuer URL; setting it enables single sign-on for the UI (§5.1). Needs `--public-url` (the redirect URL is `<public-url>/ui/oidc/callback`), `--oidc-client-id`, and `--oidc-require` or `--oidc-allow-any-user` (the error names both), or the server refuses to start |
+| `--oidc-client-id` / `--oidc-client-secret` | — | The client's credentials; the secret is optional (public clients use PKCE alone) and never logged |
+| `--oidc-name` | `SSO` | Button label: "Sign in with <name>" |
+| `--oidc-scopes` | `openid,email,profile` | `openid` is always added |
+| `--oidc-require` | — | `claim=value`, repeatable (comma-separated in the env var), all must hold at every sign-in: a string claim must equal the value, an array claim contain it, a boolean match `true`/`false` |
+| `--oidc-allow-any-user` | off | Start without `--oidc-require`: anyone the IdP authenticates gets an account (with no grants). Warned at every start |
+| `--disable-password-login` | off | Refuse password sign-in in the UI (needs `--oidc-issuer`). API tokens and the offline `admin` command are unaffected |
 
 **Worker**
 
@@ -1225,6 +1264,7 @@ Code is structured for testability: clock, ID generator, process runner and sche
 | Secrets or PII in logs | Explicit never-log list (§10.1), enforced by a golden test. |
 | Metrics exposure | Separate listener, bound privately by default in the examples. |
 | CSRF / session fixation | SameSite cookies, a per-session CSRF token, and session rotation on login. |
+| Single sign-on: account takeover, login CSRF, replay | Accounts are linked by (issuer, subject) only, never username or email. Authorization code with PKCE (S256), `state` and `nonce` per attempt, stored server-side under a single-use cookie hash; the attempt is deleted on the first callback. ID tokens are verified by go-oidc (no hand-rolled JWT). A required-claim gate at every sign-in; running without one is an explicit flag. New accounts get no grants. The IdP cannot re-enable a disabled user. |
 | Privilege escalation via `POST /client` | Grants handed out must be a subset of the caller's own. |
 | Queue owner grabs fleet share | Only `admin` can change queue weights; changes are audited. |
 | Cleartext tokens | TLS required outside localhost (warning plus docs). Optional `--require-tls` refuses to start without it. |
