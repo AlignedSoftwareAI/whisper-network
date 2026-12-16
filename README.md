@@ -540,7 +540,12 @@ the redirect URL
 ```
 
 for example `https://wn.example.com/ui/oidc/callback`. `--public-url` must be
-set to the address browsers use.
+set to the address browsers use; the server warns at startup if it is plain
+`http://` on a non-loopback host (the authorization code and the session
+cookie would cross the network in clear). `--oidc-issuer` must be an absolute
+`https://` URL (`http://` is accepted only for a loopback host, such as a local
+test IdP), and must match the `issuer` in the IdP's discovery document exactly.
+Bad OIDC settings stop the `server` command before it touches the database.
 
 **On the server:**
 
@@ -561,18 +566,29 @@ claim (such as `groups`; add the scope your IdP needs with `--oidc-scopes`)
 must contain it, a boolean claim matches `true`/`false`. The server refuses to
 start with `--oidc-issuer` and no `--oidc-require` unless you pass
 `--oidc-allow-any-user`, which lets anyone the IdP authenticates create an
-account (and logs a warning at every start).
+account (and logs a warning at every start). The flag and the environment
+variable are both split on commas, so a required value cannot contain a comma.
 
 **Accounts.** The first sign-in creates a user with **no grants** and no
-password, named from `preferred_username`, else the email's local part, made to
-fit the username rules and suffixed `-2`, `-3`, ... if taken. The name never
-changes afterwards. Accounts are matched only by the IdP's (issuer, subject),
-never by username or email, so an SSO sign-in never takes over an existing
-password account. Grant roles as for anyone (Users page, or `admin grant
---principal user:<name> ...`); the Users page shows each SSO user's verified
-email and display name so you can tell `dewey` from `dewey-2`. SSO users have
-no password to change or reset (`admin reset-password` refuses them: "user
-signs in with SSO").
+password, named from `preferred_username`, else the local part of a
+**verified** email (an unverified one is never used), else `oidc-<hash>`, made
+to fit the username rules and suffixed `-2`, `-3`, ... if taken. The name never
+changes afterwards, and it is only a label the person may have chosen: check
+who an account is before granting it anything. Accounts are matched only by the
+IdP's (issuer, subject), never by username or email, so an SSO sign-in never
+takes over an existing password account. Grant roles as for anyone (Users page,
+or `admin grant --principal user:<name> ...`). The Users page shows each SSO
+user's verified email (or "no verified email") and the display name the IdP
+sent, and asks for confirmation, naming the issuer and verified email, before
+granting to an SSO user; `admin grant` prints the same on stderr. SSO users
+have no password to change or reset (`admin reset-password` refuses them:
+"user signs in with SSO"). A user with no grants can still sign in and see the
+Queues page (queue names and their settings), but no jobs.
+
+Accounts belong to the issuer: changing `--oidc-issuer` (even only its
+spelling, such as a trailing slash) orphans every existing SSO account, and the
+next sign-ins create new accounts with no grants. There is no way to relink an
+account to a new issuer yet; disable the old accounts and grant the new ones.
 
 **Removing someone.** The required claim is checked only when someone signs
 in. A person you remove from the group at the IdP keeps any session they
@@ -584,35 +600,46 @@ at once, and the IdP can never re-enable them. Only an administrator can, with
 **Going OIDC-only.**
 
 1. Sign in once through SSO as the person who should administer the server.
-2. Grant that account `admin`:
+   The new account has no grants until step 2.
+2. On the Users page, find that account **by its verified email** (the
+   username alone may be someone else's choice), then grant it `admin`:
 
    ```sh
    docker exec wn-server whisper-network admin grant \
        --principal user:<name> --grant admin=*
    ```
 
+   The command prints the account's issuer and verified email on stderr:
+   check they are the person you mean.
+
 3. Restart the server with `--disable-password-login`
    (`WHISPER_DISABLE_PASSWORD_LOGIN=true`). The login page shows only the SSO
    button; a password sign-in gets the same `403` whatever the credentials.
    Sessions already open run to expiry. The server warns at startup if no
-   SSO-linked user holds `admin`.
+   user linked to the configured issuer holds `admin`.
 
 **Recovery.** The offline `admin` command works whatever the sign-in settings:
 from the server's host or container you can grant `admin` to another SSO user,
 re-enable a disabled one with `enable-user`, or turn `--disable-password-login`
 off again and sign in with a password. `create-user` and `reset-password` (for
-password users) keep working while password sign-in is off; `create-user` says
-so in a note.
+password users) keep working while password sign-in is off; `create-user` adds
+a note saying so when it too is given `--disable-password-login` (or sees
+`WHISPER_DISABLE_PASSWORD_LOGIN`, as it does in the server's container).
 
 **Watching it.** `whisper_ui_logins_total{method,outcome}` counts sign-ins by
 outcome (`oidc_state` or `oidc_token` rising suggests an attack or a
 misconfiguration; `oidc_claim` is people outside the gate),
 `whisper_oidc_provider_ready` is 0 while the IdP's discovery document cannot be
-fetched (the server still starts, and the SSO button answers "unavailable"
-until it can), and `whisper_oidc_idp_seconds` / `whisper_oidc_idp_errors_total`
+fetched (the server still starts, and the SSO button answers "unavailable",
+a `503` with `Retry-After: 5`, until it can), and `whisper_oidc_idp_seconds` / `whisper_oidc_idp_errors_total`
 cover the IdP calls. Refused sign-ins are logged as `auth.denied` with
-`method` and `reason`; the client secret, codes, tokens, state, nonce and claim
-values are never logged or audited.
+`method` and `reason`; a sign-in that fails on the server's side (no free
+username for a new account) is `auth.error`. The client secret, codes, tokens,
+state, nonce, the attempt cookie and claim values are never logged or audited.
+
+The in-flight sign-in is tracked by a 10-minute cookie: `wn_oidc` scoped to
+`/ui/oidc`, or `__Host-wn_oidc` on `/` when cookies are `Secure` (TLS or an
+`https://` `--public-url`).
 
 ## Configuration reference
 
@@ -667,12 +694,12 @@ for the authoritative list.
 | `--session-ttl` | `12h` | `WHISPER_SESSION_TTL` | UI session lifetime |
 | `--shutdown-timeout` | `15s` | `WHISPER_SHUTDOWN_TIMEOUT` | Graceful shutdown limit |
 | `--admin-password` | random | `WHISPER_ADMIN_PASSWORD` | Initial admin password (first start only) |
-| `--oidc-issuer` | | `WHISPER_OIDC_ISSUER` | OpenID Connect issuer URL; enables [single sign-on](#single-sign-on) for the UI. Needs `--public-url`, `--oidc-client-id`, and `--oidc-require` or `--oidc-allow-any-user` |
+| `--oidc-issuer` | | `WHISPER_OIDC_ISSUER` | OpenID Connect issuer URL (`https://`, or `http://` on a loopback host); enables [single sign-on](#single-sign-on) for the UI. Needs `--public-url`, `--oidc-client-id`, and `--oidc-require` or `--oidc-allow-any-user` |
 | `--oidc-client-id` | | `WHISPER_OIDC_CLIENT_ID` | OIDC client ID |
 | `--oidc-client-secret` | | `WHISPER_OIDC_CLIENT_SECRET` | OIDC client secret (optional for a public client using PKCE); never logged |
 | `--oidc-name` | `SSO` | `WHISPER_OIDC_NAME` | Sign-in button label: "Sign in with <name>" |
 | `--oidc-scopes` | `openid,email,profile` | `WHISPER_OIDC_SCOPES` | Scopes to request; `openid` is always added |
-| `--oidc-require` | | `WHISPER_OIDC_REQUIRE` | `claim=value` every sign-in must carry; repeatable (comma-separated in the env var), all must hold |
+| `--oidc-require` | | `WHISPER_OIDC_REQUIRE` | `claim=value` every sign-in must carry; repeatable or comma-separated (flag and env var alike, so a value cannot contain a comma), all must hold |
 | `--oidc-allow-any-user` | off | `WHISPER_OIDC_ALLOW_ANY_USER` | Run without `--oidc-require`: anyone the IdP authenticates gets an account (with no grants) |
 | `--disable-password-login` | off | `WHISPER_DISABLE_PASSWORD_LOGIN` | Refuse password sign-in in the UI (needs `--oidc-issuer`); API tokens and the `admin` command are unaffected |
 
@@ -739,7 +766,7 @@ gauge at its next periodic refresh.
 | `create-user` | `--username`, `--password` (`WHISPER_NEW_PASSWORD`; random and must be changed if unset), `--grant`, `--disable-password-login` (`WHISPER_DISABLE_PASSWORD_LOGIN`, the server's own setting: only adds a note on stderr that password sign-in is off) |
 | `reset-password` | `--username`, `--password` (`WHISPER_NEW_PASSWORD`; random if unset). Refuses single sign-on users ("user signs in with SSO") |
 | `enable-user` | `--username`: re-enable a disabled user (password or SSO), audited `user.enable` |
-| `grant` | `--principal user:<name>\|client:<id>\|worker:<id>`, `--grant role=scope`, `--revoke` |
+| `grant` | `--principal user:<name>\|client:<id>\|worker:<id>`, `--grant role=scope`, `--revoke`. Granting to an SSO user prints its issuer and verified email on stderr |
 | `list-workers` | none |
 | `approve-worker` | `--id`, `--queue` (repeatable) |
 

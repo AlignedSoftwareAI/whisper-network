@@ -97,7 +97,7 @@ flag, default on. Chosen.** Recovery is the offline `admin` CLI.
 | `--oidc-client-secret` | `WHISPER_OIDC_CLIENT_SECRET` | Optional (public clients use PKCE alone). Never logged. |
 | `--oidc-name` | `WHISPER_OIDC_NAME` | Button label, default `SSO`. |
 | `--oidc-scopes` | `WHISPER_OIDC_SCOPES` | Default `openid,email,profile` (`openid` always added). |
-| `--oidc-require` | `WHISPER_OIDC_REQUIRE` | `claim=value`, repeatable, all must hold. A string claim must equal the value; an array claim must contain it; a boolean claim matches `true`/`false`. |
+| `--oidc-require` | `WHISPER_OIDC_REQUIRE` | `claim=value`, repeatable, all must hold. A string claim must equal the value; an array claim must contain it; a boolean claim matches `true`/`false`. Flag and env var are both split on commas, so a value cannot contain one. |
 | `--oidc-allow-any-user` | `WHISPER_OIDC_ALLOW_ANY_USER` | Start without any `--oidc-require`: anyone the IdP authenticates gets an account. |
 | `--disable-password-login` | `WHISPER_DISABLE_PASSWORD_LOGIN` | Refuse password sign-in in the UI. |
 
@@ -106,9 +106,16 @@ flag, default on. Chosen.** Recovery is the offline `admin` CLI.
   `--disable-password-login` without `--oidc-issuer`, and `--oidc-issuer`
   with neither `--oidc-require` nor `--oidc-allow-any-user` (the error
   names both). With `--oidc-allow-any-user`, log a warning at every start.
+- `--oidc-issuer` must be an absolute `https://` URL (`http://` only on a
+  loopback host: 127.0.0.0/8, ::1, localhost) and must equal the discovery
+  document's `issuer`. The `server` command validates all of this while
+  parsing its flags (`server.CheckConfig`), before migrations or the admin
+  bootstrap. A plain-`http://` non-loopback `--public-url` with OIDC on is
+  warned at startup.
 - When `--disable-password-login` is set and no OIDC-linked user holds
-  `admin`, log a warning at startup (not an error: the first admin may be
-  granted by the CLI after the person's first sign-in).
+  `admin` (linked to the configured issuer: others cannot sign in), log a
+  warning at startup (not an error: the first admin may be granted by the
+  CLI after the person's first sign-in).
 
 ### Schema (migration `0013_oidc.sql`)
 
@@ -121,7 +128,7 @@ CREATE TABLE user_identities (
   PRIMARY KEY (issuer, subject));
 
 CREATE TABLE oidc_logins (
-  id TEXT PRIMARY KEY,          -- sha256 of the wn_oidc cookie value
+  id TEXT PRIMARY KEY,          -- sha256 of the attempt cookie value (wn_oidc)
   state TEXT NOT NULL, nonce TEXT NOT NULL, verifier TEXT NOT NULL,
   next TEXT NOT NULL, expires_at INTEGER NOT NULL);
 ```
@@ -137,16 +144,21 @@ never by relying on `VerifyPassword` failing.
    existing per-IP login limiter). Generate state, nonce, PKCE verifier
    (S256) and a random cookie value; insert an `oidc_logins` row keyed by the
    cookie's hash, expiring in 10 minutes; set `wn_oidc` (HttpOnly, Lax,
-   Secure per `CookieSecure`, `Path=/ui/oidc`); redirect to the IdP.
-2. **`GET /ui/oidc/callback?code&state`** Look up and **delete** the row from
-   the `wn_oidc` cookie (single use); clear the cookie. Require the row to be
+   `Path=/ui/oidc`), or, when `CookieSecure`, `__Host-wn_oidc` (Secure,
+   `Path=/`, as the prefix requires); redirect to the IdP. 503
+   `oidc_unavailable` (with `Retry-After: 5`) until discovery succeeds.
+2. **`GET /ui/oidc/callback?code&state`** Look up the row from the attempt
+   cookie on the reader pool (no write lock for unknown attempts), then
+   **delete** it (single use); clear the cookie. Require the row to be
    unexpired and `state` to match (constant-time). An `error` parameter from
    the IdP is shown as a generic failure, but only after the attempt
    checks: a forged `?error=` without a valid attempt is treated as an
    expired attempt (`oidc_state`), and an IdP error redirect that omits
-   `state` (non-conforming) likewise shows the "expired" page. Exchange the code with the
-   verifier; verify the ID token with go-oidc (issuer, audience = client ID,
-   expiry, signature) and check `nonce`.
+   `state` (non-conforming) likewise shows the "expired" page. A valid attempt
+   with neither `code` nor `error` is refused as `oidc_token` without calling
+   the IdP. Exchange the code with the verifier; verify the ID token with
+   go-oidc (issuer, audience = client ID, expiry, signature), check `nonce`,
+   and require a non-empty `sub`. IdP response bodies are capped at 1 MiB.
 3. Check every `--oidc-require` against the ID-token claims, falling back to
    the userinfo endpoint for claims absent from the token. Failure: refuse.
 4. **Find or create**, in one transaction:
@@ -160,7 +172,8 @@ never by relying on `VerifyPassword` failing.
 
 ### Usernames
 
-From `preferred_username`, else the email local part, else `oidc-<first 8
+From `preferred_username`, else the local part of a **verified** email (an
+unverified one could squat someone else's name), else `oidc-<first 8
 hex of sha256(subject)>`. Lowercase; map runs of characters outside
 `[a-z0-9-]` to `-`; trim leading `-`; cut to 63. If taken, append `-2`,
 `-3`, … (cut to fit). Never matched against existing accounts. The username
@@ -171,8 +184,8 @@ is fixed at creation; later IdP changes do not rename it.
 - `/ui/password` is not offered (redirect to the dashboard) to SSO users,
   nor to anyone while password sign-in is off; the must-change-password
   gate cannot apply to SSO users since the flag is 0.
-- `Ops.ResetPassword` (`admin reset-password`; the UI has no reset) refuses
-  an OIDC-linked user (`store.ErrConflict`, `409` over HTTP, "user signs in
+- `Ops.ResetPassword` (`admin reset-password`; the UI and the API have no
+  reset) refuses an OIDC-linked user (`store.ErrConflict`, "user signs in
   with SSO"; the CLI exits non-zero), so no account has two ways in.
 
 ### `--disable-password-login`
@@ -244,13 +257,14 @@ key-rotation problem shows up as `outcome="oidc_token"`.
 | `auth.login` (new) | info | `method`, `user`, `remote`, `new_user` (bool, oidc only) | A UI session starts (logged by `StartSession` from its `LoginInfo`). |
 | `auth.denied` (existing) | warn | `method`, `reason` (the outcome values above), `remote`, `user` only when the identity is linked or the username exists | Any refused sign-in. Replaces the existing un-reasoned denial log on the login path. |
 | `oidc.provider` (new) | info on success, warn on each failed attempt, error after 5 minutes of failures | `issuer`, `outcome`, `error`, `attempt`, `duration_ms` | Discovery at startup and its retries. |
-| `oidc.idp_error` (new) | warn | `op`, `error` (IdP `error` code, plus `error_description` cut to 200 characters), `status` | The IdP returned an error on the redirect, token or userinfo call. |
+| `oidc.idp_error` (new) | warn | `op` (`authorize`, `exchange`, `userinfo`), `error` (IdP `error` code, plus `error_description` cut to 200 characters), `status` | The IdP returned an error on the redirect, token or userinfo call (a failed discovery is `oidc.provider`). |
+| `auth.error` (new) | error | `method`, `reason` (`username_exhausted`, with `route` and `remote`; `username_lookup`) | A sign-in failed on the server's side; not a refusal, not a `whisper_ui_logins_total` outcome. |
 | `admin.change` (existing) | info | as today | `user.create` via OIDC (self-signup; existing `Ops.commit` behaviour) and `user.enable`, alongside their audit entries. |
 | `reaper.run` (existing) | debug (unchanged) | add `oidc_logins_deleted` count | Expired sign-in attempts deleted. |
-| `server.auth_config` (new) | info / warn | `oidc_issuer`, `oidc_client_id`, `oidc_require` (claim names only), `oidc_allow_any_user`, `ui_login_methods` (list: `password`, `oidc`); warnings carry `setting` | At start with `--oidc-issuer`. Warn on `--oidc-allow-any-user`, and on password sign-in disabled with no SSO admin. The method list replaces a `password_login` bool: log hygiene (`obs.IsForbiddenField`) forbids keys containing "password". |
+| `server.auth_config` (new) | info / warn | `oidc_issuer`, `oidc_client_id`, `oidc_require` (claim names only), `oidc_allow_any_user`, `ui_login_methods` (list: `password`, `oidc`); warnings carry `setting` | At start with `--oidc-issuer`. Warn on `--oidc-allow-any-user`, on password sign-in disabled with no SSO admin of the configured issuer, and on a plain-`http://` non-loopback `--public-url`. The method list replaces a `password_login` bool: log hygiene (`obs.IsForbiddenField`) forbids keys containing "password". |
 
 **Never logged, audited or used as a label:** client secret, authorization
-code, ID/access tokens, state, nonce, PKCE verifier, the `wn_oidc` cookie,
+code, ID/access tokens, state, nonce, PKCE verifier, the attempt cookie,
 claim values (other than the derived username, which is already a log
 field), and the subject.
 
@@ -266,8 +280,11 @@ audit entry; they hold no decisions).
 
 Discovery runs at startup in the background with backoff. Until it
 succeeds, the SSO button still renders and `/ui/oidc/start` shows "Single
-sign-on is unavailable, try again shortly" (`503`, logged). The server
-always starts. The JWKS cache is go-oidc's.
+sign-on is unavailable, try again shortly" (`503` with `Retry-After: 5`,
+logged). The server always starts; `server.New` builds the provider and
+`Server.Start` runs discovery with the other background loops (`Close`
+waits for it). The JWKS cache is go-oidc's; the go-oidc Provider is built
+from a context carrying only the HTTP client.
 
 ### UI
 
@@ -276,7 +293,11 @@ always starts. The JWKS cache is go-oidc's.
 - Users page (there is no per-user page today; none is added): a
   "Sign-in" column (`password` or `SSO`) and, for SSO users, the IdP's
   verified email and display name plus last SSO sign-in, so an admin can
-  tell `dewey` from `dewey-2` before granting. *(Builder-check call: storing
+  tell `dewey` from `dewey-2` before granting. The verified email is shown
+  prominently (or "no verified email"), the display name is labelled "name
+  from IdP", and a grant to an SSO user asks for confirmation naming its
+  issuer and verified email; `admin grant` prints the same on stderr.
+  *(Builder-check call: storing
   email and name is for identification by admins; the "no claims" rule
   applies to audit details and logs, not this table.)*
 
@@ -288,9 +309,14 @@ claim example, going OIDC-only).
 
 ## Left to the builder
 
-- Package layout (likely `internal/auth/oidc` for the protocol wrapper,
-  handlers in `internal/ui`, find-or-create in `internal/server` ops +
-  `internal/store`).
+- Package layout (as built: `internal/auth/oidc` for the protocol wrapper,
+  with its own error kinds `KindExchange` / `KindToken`; `internal/server`
+  owns attempt state and admission through `Server.BeginOIDC`,
+  `TakeOIDCAttempt` and `FinishOIDC`, with `Ops.OIDCSignIn` checking the
+  required claims first and returning `*SignInRefused` or
+  `ErrNoFreeUsername`; handlers, cookies and refusal metrics/logs/audit in
+  `internal/ui`; storage in `internal/store`). Changing `--oidc-issuer`
+  orphans existing SSO accounts; there is no relink yet.
 - Test strategy. Expect an in-process fake IdP on `httptest` (discovery,
   JWKS, token endpoint, signing key) covering: happy path, wrong/missing
   state, replayed callback, bad nonce, wrong audience, expired token,
