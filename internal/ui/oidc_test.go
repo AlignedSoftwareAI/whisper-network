@@ -100,7 +100,7 @@ func (e *env) metricsText() string {
 }
 
 func loginsMetric(method, outcome string, n int) string {
-	return fmt.Sprintf(`whisper_ui_logins_total{method=%q,outcome=%q} %d`, method, outcome, n)
+	return fmt.Sprintf("whisper_ui_logins_total{method=%q,outcome=%q} %d\n", method, outcome, n)
 }
 
 // loginFailures returns the target and decoded details of each
@@ -413,8 +413,30 @@ func TestOIDCExchangeFailures(t *testing.T) {
 	assertRefusal(t, e, "oidc_exchange", 1, "")
 	idp.FailUserinfo(0)
 
+	// The token endpoint failing is an IdP failure too: 502, audited.
+	idp.FailToken(http.StatusInternalServerError)
+	b := e.browser()
+	code, state := idp.Authorize(b.ssoStart(""))
+	resp, body = b.ssoCallback(code, state)
+	assert.Equal(t, http.StatusBadGateway, resp.StatusCode)
+	assert.Contains(t, body, ssoFailed)
+	assertRefusal(t, e, "oidc_exchange", 2, "")
+	assert.Equal(t, "exchange", e.lastDenied()[obs.FieldOp])
+	idp.FailToken(0)
+
 	_, err := e.st.UserByUsername(e.ctx, "sam")
 	assert.ErrorIs(t, err, store.ErrNotFound)
+
+	logs := string(e.logs.Bytes())
+	obstest.AssertClean(t, []byte(logs))
+	idToken, access := idp.LastTokens()
+	for what, secret := range map[string]string{"code": code, "state": state, "id token": idToken,
+		"access token": access, "email": "sam@example.com", "display name": "Sam Quinn",
+		"client secret": testClientSecret, "subject": oidctest.DefaultSubject, "audience": "someone-else"} {
+		if secret != "" {
+			assert.NotContains(t, logs, secret, "log leaks the %s", what)
+		}
+	}
 }
 
 func TestOIDCRequiredClaim(t *testing.T) {
@@ -521,9 +543,8 @@ func TestOIDCStartRateLimited(t *testing.T) {
 	assert.Equal(t, http.StatusTooManyRequests, resp.StatusCode)
 	assert.Contains(t, body, "Too many sign-in attempts")
 	assert.Contains(t, e.metricsText(), loginsMetric("oidc", "rate_limited", 1))
-	d := e.lastDenied()
-	assert.Equal(t, "oidc", d[obs.FieldMethod])
-	assert.Equal(t, "rate_limited", d[obs.FieldReason])
+	assert.Equal(t, "60", resp.Header.Get("Retry-After"))
+	assertRefusal(t, e, "rate_limited", 1, unaudited)
 }
 
 func TestOIDCNextIsSafe(t *testing.T) {
@@ -586,6 +607,9 @@ func TestOIDCLoginPage(t *testing.T) {
 	assert.Contains(t, body, `name="password"`)
 	resp, _ = newEnv(t).browser().get("/ui/oidc/start")
 	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+	resp, _ = newEnv(t).browser().get("/ui/oidc/callback?code=x&state=y")
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode, "no callback without OIDC")
+	assert.Nil(t, respCookie(resp, oidcCookieName))
 }
 
 func TestPasswordLoginDisabled(t *testing.T) {
@@ -801,7 +825,7 @@ func TestOIDCForgedIdPError(t *testing.T) {
 	assert.NotContains(t, body, ssoCancelled)
 	assertRefusal(t, e, "oidc_state", 1, unaudited)
 	assert.Empty(t, e.logs.events(t, obs.EventOIDCIdPError), "not the IdP's error")
-	assert.NotContains(t, e.metricsText(), loginsMetric("oidc", "oidc_idp_error", 1))
+	assert.NotContains(t, e.metricsText(), `whisper_ui_logins_total{method="oidc",outcome="oidc_idp_error"}`)
 
 	resp, _ = victim.ssoCallback(code, state)
 	require.Equal(t, http.StatusSeeOther, resp.StatusCode)

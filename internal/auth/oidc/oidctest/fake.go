@@ -45,6 +45,13 @@ type Fake struct {
 	noUserinfo    bool   // userinfo_endpoint not advertised
 	userinfoSub   string // overrides userinfo's sub when non-empty
 	userinfoFail  int    // userinfo HTTP status when non-zero
+	clientID      string // with clientSecret: the registered client, if set
+	clientSecret  string
+	tokenFail     int    // token endpoint HTTP status when non-zero
+	tokenDrop     bool   // token endpoint drops the connection
+	issuer        string // overrides the ID token's iss when non-empty
+	foreignKey    *rsa.PrivateKey
+	omitIDToken   bool
 	lastIDToken   string
 	lastAccess    string
 	codes         map[string]authRequest
@@ -121,6 +128,63 @@ func (f *Fake) FailUserinfo(status int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.userinfoFail = status
+}
+
+// SetClientCredentials registers the client: the token endpoint then
+// requires this client ID and secret (HTTP Basic or form fields) and
+// answers anything else 401 invalid_client. Unset, any client ID is
+// accepted without a secret (a public client).
+func (f *Fake) SetClientCredentials(id, secret string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.clientID, f.clientSecret = id, secret
+}
+
+// FailToken makes the token endpoint answer with HTTP status and a plain
+// text body (no OAuth error code); 0 restores normal answers.
+func (f *Fake) FailToken(status int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.tokenFail = status
+}
+
+// DropToken makes the token endpoint close the connection without an
+// answer (a network failure) while drop is true.
+func (f *Fake) DropToken(drop bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.tokenDrop = drop
+}
+
+// SetIssuer makes ID tokens carry iss instead of the fake's URL; ""
+// restores it.
+func (f *Fake) SetIssuer(iss string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.issuer = iss
+}
+
+// SignWithForeignKey makes ID tokens signed by a key the JWKS does not
+// publish (same key ID) while on is true.
+func (f *Fake) SignWithForeignKey(on bool) {
+	f.t.Helper()
+	var k *rsa.PrivateKey
+	if on {
+		var err error
+		if k, err = rsa.GenerateKey(rand.Reader, 1024); err != nil {
+			f.t.Fatalf("oidctest: generate key: %v", err)
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.foreignKey = k
+}
+
+// OmitIDToken makes token responses leave out id_token while on is true.
+func (f *Fake) OmitIDToken(on bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.omitIDToken = on
 }
 
 // LastTokens returns the ID token and access token most recently issued,
@@ -237,13 +301,42 @@ func tokenError(w http.ResponseWriter, code, desc string) {
 }
 
 func (f *Fake) token(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	fail, drop := f.tokenFail, f.tokenDrop
+	wantID, wantSecret := f.clientID, f.clientSecret
+	f.mu.Unlock()
+	if drop {
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close()
+				return
+			}
+		}
+		f.t.Errorf("oidctest: cannot drop the token connection")
+		return
+	}
+	if fail != 0 {
+		http.Error(w, "token failure", fail)
+		return
+	}
 	if err := r.ParseForm(); err != nil {
 		tokenError(w, "invalid_request", "bad form")
 		return
 	}
-	clientID, _, ok := r.BasicAuth()
-	if !ok {
-		clientID = r.PostForm.Get("client_id")
+	clientID, secret, ok := r.BasicAuth()
+	if ok {
+		// RFC 6749 §2.3.1: Basic credentials are form-encoded.
+		clientID, _ = url.QueryUnescape(clientID)
+		secret, _ = url.QueryUnescape(secret)
+	} else {
+		clientID, secret = r.PostForm.Get("client_id"), r.PostForm.Get("client_secret")
+	}
+	if wantID != "" && (clientID != wantID ||
+		subtle.ConstantTimeCompare([]byte(secret), []byte(wantSecret)) != 1) {
+		w.Header().Set("WWW-Authenticate", `Basic realm="token"`)
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid_client",
+			"error_description": "client authentication failed"})
+		return
 	}
 	if r.PostForm.Get("grant_type") != "authorization_code" {
 		tokenError(w, "unsupported_grant_type", "want authorization_code")
@@ -276,6 +369,9 @@ func (f *Fake) token(w http.ResponseWriter, r *http.Request) {
 	maps.Copy(claims, f.claims)
 	now := time.Now()
 	claims["iss"] = f.srv.URL
+	if f.issuer != "" {
+		claims["iss"] = f.issuer
+	}
 	claims["aud"] = req.clientID
 	if f.audience != "" {
 		claims["aud"] = f.audience
@@ -288,9 +384,13 @@ func (f *Fake) token(w http.ResponseWriter, r *http.Request) {
 	}
 	access := randString()
 	f.tokens[access], _ = claims["sub"].(string)
+	key, omit := f.key, f.omitIDToken
+	if f.foreignKey != nil {
+		key = f.foreignKey
+	}
 	f.mu.Unlock()
 
-	idToken, err := f.sign(claims)
+	idToken, err := sign(key, claims)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -298,12 +398,16 @@ func (f *Fake) token(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.lastIDToken, f.lastAccess = idToken, access
 	f.mu.Unlock()
-	writeJSON(w, http.StatusOK, map[string]any{
+	out := map[string]any{
 		"access_token": access,
 		"token_type":   "Bearer",
 		"expires_in":   300,
 		"id_token":     idToken,
-	})
+	}
+	if omit {
+		delete(out, "id_token")
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (f *Fake) userinfoHandler(w http.ResponseWriter, r *http.Request) {
@@ -332,8 +436,8 @@ func (f *Fake) userinfoHandler(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-func (f *Fake) sign(claims map[string]any) (string, error) {
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: f.key},
+func sign(key *rsa.PrivateKey, claims map[string]any) (string, error) {
+	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: key},
 		(&jose.SignerOptions{}).WithType("JWT").WithHeader("kid", keyID))
 	if err != nil {
 		return "", err

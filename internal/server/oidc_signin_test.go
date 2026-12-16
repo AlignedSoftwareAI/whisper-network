@@ -2,8 +2,10 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -86,8 +88,8 @@ func TestOIDCSignInCreates(t *testing.T) {
 	}
 
 	m := h.metricsText()
-	assert.Contains(t, m, "whisper_oidc_users_created_total 1")
-	assert.Contains(t, m, `whisper_users{method="oidc",state="active"} 1`)
+	assert.Contains(t, m, "whisper_oidc_users_created_total 1\n")
+	assert.Contains(t, m, `whisper_users{method="oidc",state="active"} 1`+"\n")
 }
 
 func TestOIDCSignInExisting(t *testing.T) {
@@ -117,7 +119,7 @@ func TestOIDCSignInExisting(t *testing.T) {
 	assert.Equal(t, "Robert", ident.Name)
 	require.NotNil(t, ident.LastLoginAt)
 	assert.True(t, ident.LastLoginAt.After(*first.LastLoginAt), "last_login_at advances")
-	assert.Contains(t, h.metricsText(), "whisper_oidc_users_created_total 1")
+	assert.Contains(t, h.metricsText(), "whisper_oidc_users_created_total 1\n")
 }
 
 func TestOIDCSignInNeverMatchesByName(t *testing.T) {
@@ -281,7 +283,7 @@ func TestOIDCSignInConcurrentFirst(t *testing.T) {
 		assert.Equal(t, 1, nCreated, "round %d: exactly one caller created the user", r)
 		assert.Len(t, userCreates(h, mark), 1, "round %d: exactly one user.create", r)
 	}
-	assert.Contains(t, h.metricsText(), fmt.Sprintf("whisper_oidc_users_created_total %d", rounds))
+	assert.Contains(t, h.metricsText(), fmt.Sprintf("whisper_oidc_users_created_total %d\n", rounds))
 }
 
 func TestOIDCSignInRequiredClaims(t *testing.T) {
@@ -447,4 +449,34 @@ func TestOIDCSignInUnverifiedEmailNoUsername(t *testing.T) {
 	u, _, err = h.srv.Ops().OIDCSignIn(h.ctx, id)
 	require.NoError(t, err)
 	assert.Equal(t, "victim", u.Username, "a verified email may name the account")
+}
+
+// TestOIDCSignInCorruptLink: an identity whose user row is gone (possible
+// only with foreign keys off, e.g. a hand-edited database) is an error,
+// never a reason to create another account.
+func TestOIDCSignInCorruptLink(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	id := oidcIdentity("sub-ghost", "ghost")
+	u, _, err := h.srv.Ops().OIDCSignIn(h.ctx, id)
+	require.NoError(t, err)
+
+	raw, err := sql.Open("sqlite", "file:"+filepath.Join(h.dir, "wn.db")+"?_pragma=foreign_keys(0)&_pragma=busy_timeout(5000)")
+	require.NoError(t, err)
+	defer raw.Close()
+	_, err = raw.ExecContext(h.ctx, `DELETE FROM users WHERE id = ?`, u.ID)
+	require.NoError(t, err)
+
+	mark := h.auditMark()
+	got, created, err := h.srv.Ops().OIDCSignIn(h.ctx, id)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "linked to missing user")
+	assert.NotContains(t, err.Error(), "sub-ghost")
+	assert.Nil(t, got)
+	assert.False(t, created)
+	assert.Empty(t, userCreates(h, mark), "no user.create")
+	_, err = h.st.UserByUsername(h.ctx, "ghost-2")
+	assert.ErrorIs(t, err, store.ErrNotFound, "no new user")
+	_, err = h.st.UserByUsername(h.ctx, "ghost")
+	assert.ErrorIs(t, err, store.ErrNotFound)
 }

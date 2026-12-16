@@ -152,6 +152,7 @@ const testClientSecret = "oidc-client-secret-for-tests"
 // internal/server/oidc_config_test.go does), allowing any user unless the
 // test sets OIDCRequire.
 func withOIDC(idp *oidctest.Fake) func(*server.Config) {
+	idp.SetClientCredentials("wn", testClientSecret)
 	return func(c *server.Config) {
 		c.PublicURL, c.OIDCIssuer, c.OIDCClientID, c.OIDCClientSecret = "https://wn.example", idp.URL(), "wn", testClientSecret
 		c.OIDCName = "Acme ID"

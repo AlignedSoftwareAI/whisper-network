@@ -255,7 +255,7 @@ func TestUsersGauge(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t)
 	series := func(method, state string, n int) string {
-		return `whisper_users{method="` + method + `",state="` + state + `"} ` + strconv.Itoa(n)
+		return `whisper_users{method="` + method + `",state="` + state + `"} ` + strconv.Itoa(n) + "\n"
 	}
 	m := h.metricsText()
 	assert.Contains(t, m, series("password", "active", 1), "bootstrap admin, set at New")
@@ -371,9 +371,9 @@ func TestUsersGaugeSelfHeals(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t)
 	ssoUser(t, h, "sam") // straight to the store: no refresh
-	assert.Contains(t, h.metricsText(), `whisper_users{method="oidc",state="active"} 0`)
+	assert.Contains(t, h.metricsText(), `whisper_users{method="oidc",state="active"} 0`+"\n")
 	h.srv.refreshStats(h.ctx)
-	assert.Contains(t, h.metricsText(), `whisper_users{method="oidc",state="active"} 1`)
+	assert.Contains(t, h.metricsText(), `whisper_users{method="oidc",state="active"} 1`+"\n")
 }
 
 func TestChangePasswordRefusesUnverified(t *testing.T) {

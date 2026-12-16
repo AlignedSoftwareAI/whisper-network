@@ -86,6 +86,10 @@ func TestLoginRateLimit(t *testing.T) {
 	assert.Equal(t, http.StatusTooManyRequests, resp.StatusCode, "even the right password waits")
 	assert.Contains(t, body, "Too many sign-in attempts")
 	assert.Equal(t, "60", resp.Header.Get("Retry-After"))
+	assert.Contains(t, e.metricsText(), loginsMetric("password", "rate_limited", 1))
+	for _, f := range e.loginFailures() {
+		assert.NotEqual(t, "rate_limited", f["reason"], "rate limiting is not audited")
+	}
 
 	e.clk.Advance(loginInterval)
 	resp, _ = b.submitLogin("alice", "alice-password", "")

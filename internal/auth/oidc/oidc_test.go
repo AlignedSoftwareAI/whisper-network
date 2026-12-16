@@ -28,6 +28,7 @@ import (
 )
 
 const (
+	testSecret   = "s3cret-client-secret"
 	testClientID = "whisper-client"
 	testRedirect = "https://whisper.example/ui/oidc/callback"
 )
@@ -66,8 +67,9 @@ func setup(t *testing.T, f *oidctest.Fake, cfg Config, tune *tuning) *harness {
 	if cfg.ClientID == "" {
 		cfg.ClientID = testClientID
 	}
-	cfg.ClientSecret = "s3cret-client-secret"
+	cfg.ClientSecret = testSecret
 	cfg.RedirectURL = testRedirect
+	f.SetClientCredentials(cfg.ClientID, cfg.ClientSecret)
 	logs := &syncBuffer{}
 	log := obs.NewLogger(zerolog.New(logs), obs.ModeServer)
 	m := obs.NewMetrics(metrics.NewSet())
@@ -101,6 +103,10 @@ func discover(ctx context.Context, p *Provider) <-chan struct{} {
 	}()
 	return done
 }
+
+// fastTuning retries discovery every few milliseconds and never escalates
+// to error level within a test.
+var fastTuning = tuning{initial: time.Millisecond, max: 5 * time.Millisecond, errorAfter: time.Hour}
 
 func ready(t *testing.T, f *oidctest.Fake) *harness {
 	t.Helper()
@@ -145,7 +151,7 @@ func scrape(t *testing.T, m *obs.Metrics) string {
 // assertNoSecrets checks that none of the flow's secrets reached the logs.
 func assertNoSecrets(t *testing.T, logs string, s flowSecrets, extra ...string) {
 	t.Helper()
-	for _, v := range append([]string{s.state, s.nonce, s.verifier, s.code, "s3cret-client-secret",
+	for _, v := range append([]string{s.state, s.nonce, s.verifier, s.code, testSecret,
 		oidctest.DefaultSubject, s.idToken, s.accessToken}, extra...) {
 		if v != "" {
 			assert.NotContains(t, logs, v)
@@ -172,9 +178,9 @@ func TestExchangeHappyPath(t *testing.T) {
 
 	out := scrape(t, h.m)
 	assert.Contains(t, out, "whisper_oidc_provider_ready 1\n")
-	assert.Contains(t, out, `whisper_oidc_idp_seconds_count{op="discovery"} 1`)
-	assert.Contains(t, out, `whisper_oidc_idp_seconds_count{op="exchange"} 1`)
-	assert.Contains(t, out, `whisper_oidc_idp_seconds_count{op="userinfo"} 1`)
+	assert.Contains(t, out, `whisper_oidc_idp_seconds_count{op="discovery"} 1`+"\n")
+	assert.Contains(t, out, `whisper_oidc_idp_seconds_count{op="exchange"} 1`+"\n")
+	assert.Contains(t, out, `whisper_oidc_idp_seconds_count{op="userinfo"} 1`+"\n")
 	assert.NotContains(t, out, "whisper_oidc_idp_errors_total")
 	require.NotEmpty(t, s.idToken)
 	require.NotEmpty(t, s.accessToken)
@@ -183,32 +189,56 @@ func TestExchangeHappyPath(t *testing.T) {
 
 func TestExchangeRejects(t *testing.T) {
 	cases := []struct {
-		name    string
-		fake    func(*oidctest.Fake)
-		flow    func(*flowSecrets)
-		kind    string
-		idpErr  string // expected whisper_oidc_idp_errors_total series, if any
-		idpLogs bool
+		name   string
+		fake   func(*oidctest.Fake) // applied once the provider is ready
+		flow   func(*flowSecrets)
+		kind   string
+		idpErr string   // expected whisper_oidc_idp_errors_total series, if any
+		logs   []string // expected in the oidc.idp_error line; nil means no such line
 	}{
 		{name: "wrong nonce", fake: func(f *oidctest.Fake) { f.SetNonceOverride("attacker-nonce") }, kind: KindToken},
 		{name: "wrong audience", fake: func(f *oidctest.Fake) { f.SetAudience("other-client") }, kind: KindToken},
 		{name: "expired token", fake: func(f *oidctest.Fake) { f.SetExpiry(-time.Minute) }, kind: KindToken},
+		{name: "wrong issuer", fake: func(f *oidctest.Fake) { f.SetIssuer("https://evil.example") }, kind: KindToken},
+		{name: "foreign signing key", fake: func(f *oidctest.Fake) { f.SignWithForeignKey(true) }, kind: KindToken},
+		{
+			name: "no id token", fake: func(f *oidctest.Fake) { f.OmitIDToken(true) }, kind: KindToken,
+			idpErr: `whisper_oidc_idp_errors_total{op="exchange",kind="invalid_response"} 1` + "\n",
+			logs:   []string{`"status":200`, `"error":"token response has no id_token"`},
+		},
 		{
 			name: "wrong PKCE verifier", flow: func(s *flowSecrets) { s.verifier = "a-different-verifier-value-0123456789" },
-			kind: KindExchange, idpErr: `whisper_oidc_idp_errors_total{op="exchange",kind="http_status"} 1`, idpLogs: true,
+			kind: KindExchange, idpErr: `whisper_oidc_idp_errors_total{op="exchange",kind="http_status"} 1` + "\n",
+			logs: []string{`"status":400`, `"error":"invalid_grant: `},
 		},
 		{
 			name: "unknown code", flow: func(s *flowSecrets) { s.code = "not-a-code-the-idp-issued" },
-			kind: KindExchange, idpErr: `whisper_oidc_idp_errors_total{op="exchange",kind="http_status"} 1`, idpLogs: true,
+			kind: KindExchange, idpErr: `whisper_oidc_idp_errors_total{op="exchange",kind="http_status"} 1` + "\n",
+			logs: []string{`"status":400`, `"error":"invalid_grant: `},
+		},
+		{
+			name: "wrong client secret", fake: func(f *oidctest.Fake) { f.SetClientCredentials(testClientID, "another-secret") },
+			kind: KindExchange, idpErr: `whisper_oidc_idp_errors_total{op="exchange",kind="http_status"} 1` + "\n",
+			logs: []string{`"status":401`, `"error":"invalid_client: `},
+		},
+		{
+			name: "token endpoint 500", fake: func(f *oidctest.Fake) { f.FailToken(http.StatusInternalServerError) },
+			kind: KindExchange, idpErr: `whisper_oidc_idp_errors_total{op="exchange",kind="http_status"} 1` + "\n",
+			logs: []string{`"status":500`, `"error":"http_500"`},
+		},
+		{
+			name: "token endpoint unreachable", fake: func(f *oidctest.Fake) { f.DropToken(true) },
+			kind: KindExchange, idpErr: `whisper_oidc_idp_errors_total{op="exchange",kind="network"} 1` + "\n",
+			logs: []string{`"op":"exchange"`},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			f := oidctest.New(t)
+			h := ready(t, f)
 			if tc.fake != nil {
 				tc.fake(f)
 			}
-			h := ready(t, f)
 			id, err, s := h.login(t, tc.flow)
 			require.Error(t, err)
 			assert.Nil(t, id)
@@ -223,15 +253,17 @@ func TestExchangeRejects(t *testing.T) {
 			} else {
 				assert.NotContains(t, out, "whisper_oidc_idp_errors_total")
 			}
-			if tc.idpLogs {
+			if tc.logs != nil {
 				assert.Contains(t, logs, `"event":"oidc.idp_error"`)
 				assert.Contains(t, logs, `"op":"exchange"`)
-				assert.Contains(t, logs, `"status":400`)
-				assert.Contains(t, logs, `"error":"invalid_grant: `)
+				for _, want := range tc.logs {
+					assert.Contains(t, logs, want)
+				}
+				assert.NotContains(t, logs, "token failure", "the IdP's response body is not logged")
 			} else {
 				assert.NotContains(t, logs, "oidc.idp_error")
 			}
-			assertNoSecrets(t, logs, s, "attacker-nonce")
+			assertNoSecrets(t, logs, s, "attacker-nonce", "another-secret")
 		})
 	}
 }
@@ -328,7 +360,7 @@ func TestExchangeUserinfoFallback(t *testing.T) {
 func TestProviderNotReadyThenReady(t *testing.T) {
 	f := oidctest.New(t)
 	f.FailDiscovery(true)
-	h := setup(t, f, Config{}, nil)
+	h := setup(t, f, Config{}, &fastTuning)
 
 	require.Eventually(t, func() bool { return strings.Contains(h.logs.String(), `"level":"warn"`) },
 		5*time.Second, 5*time.Millisecond)
@@ -502,7 +534,7 @@ func TestExchangeUserinfoSubjectMismatch(t *testing.T) {
 	assert.Equal(t, KindToken, oe.Kind)
 	assert.Equal(t, OpUserinfo, oe.Op)
 	assert.NotContains(t, err.Error(), "someone-else-entirely")
-	assert.Contains(t, scrape(t, h.m), `whisper_oidc_idp_errors_total{op="userinfo",kind="invalid_response"} 1`)
+	assert.Contains(t, scrape(t, h.m), `whisper_oidc_idp_errors_total{op="userinfo",kind="invalid_response"} 1`+"\n")
 	assertNoSecrets(t, h.logs.String(), s, "someone-else-entirely")
 }
 
@@ -518,7 +550,7 @@ func TestExchangeUserinfoHTTPFailure(t *testing.T) {
 	require.ErrorAs(t, err, &oe)
 	assert.Equal(t, KindExchange, oe.Kind)
 	assert.Equal(t, OpUserinfo, oe.Op)
-	assert.Contains(t, scrape(t, h.m), `whisper_oidc_idp_errors_total{op="userinfo",kind="http_status"} 1`)
+	assert.Contains(t, scrape(t, h.m), `whisper_oidc_idp_errors_total{op="userinfo",kind="http_status"} 1`+"\n")
 	logs := h.logs.String()
 	assert.Contains(t, logs, `"event":"oidc.idp_error"`)
 	assert.Contains(t, logs, `"op":"userinfo"`)
