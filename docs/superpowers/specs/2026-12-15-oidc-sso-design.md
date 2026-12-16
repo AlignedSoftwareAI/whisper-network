@@ -205,6 +205,46 @@ disables the user, which ends their sessions.
 
 Tokens, codes and claim values are never audited or logged.
 
+### Observability
+
+Follows DESIGN.md §10: stable dotted events with the `obs.Field*`
+constants, VictoriaMetrics metrics with bounded labels only (never a user,
+subject, issuer path or email as a label).
+
+**Metrics**
+
+| Metric | Type | Labels | Why |
+|---|---|---|---|
+| `whisper_ui_logins_total` | counter | `method` (`password`, `oidc`), `outcome` (`ok`, `bad_credentials`, `disabled`, `rate_limited`, `busy`, `password_login_disabled`, `oidc_unavailable`, `oidc_idp_error`, `oidc_state`, `oidc_exchange`, `oidc_token`, `oidc_claim`) | Sign-in success and failure by cause. Covers password sign-in too, which has no metric today. A spike in `oidc_state` or `oidc_token` is an attack or a misconfiguration; `oidc_claim` is people outside the gate. |
+| `whisper_oidc_users_created_total` | counter | — | Account growth from first sign-ins; watch it under `--oidc-allow-any-user`. |
+| `whisper_oidc_idp_seconds` | histogram | `op` (`discovery`, `exchange`, `userinfo`) | IdP latency, separate from our own handler time. |
+| `whisper_oidc_idp_errors_total` | counter | `op`, `kind` (`network`, `http_status`, `invalid_response`) | IdP failures without parsing logs. |
+| `whisper_oidc_provider_ready` | gauge | — | 0 until discovery succeeds, then 1. Alert when 0 for more than a few minutes. |
+| `whisper_users` | gauge | `method` (`password`, `oidc`), `state` (`active`, `disabled`) | Updated at startup and on create, disable and enable. |
+
+JWKS refreshes happen inside go-oidc and are not separately counted; a
+key-rotation problem shows up as `outcome="oidc_token"`.
+
+**Logs**
+
+| Event | Level | Fields | When |
+|---|---|---|---|
+| `auth.login` (new) | info | `method`, `user`, `remote`, `new_user` (bool, oidc) | A UI session starts. |
+| `auth.denied` (existing) | warn | `method`, `reason` (the outcome values above), `remote`, `user` only when the identity is linked or the username exists | Any refused sign-in. Replaces the existing un-reasoned denial log on the login path. |
+| `oidc.provider` (new) | info on success, warn on each failed attempt, error after 5 minutes of failures | `issuer`, `outcome`, `error`, `attempt`, `duration_ms` | Discovery at startup and its retries. |
+| `oidc.idp_error` (new) | warn | `op`, `error` (IdP `error` code, plus `error_description` cut to 200 characters), `status` | The IdP returned an error on the redirect, token or userinfo call. |
+| `admin.change` (existing) | info | as today | `user.create` via OIDC and `user.enable`, alongside their audit entries. |
+| `reaper.run` (existing) | info | add `oidc_logins` count | Expired sign-in attempts deleted. |
+| startup config (existing server start log) | info / warn | `oidc_issuer`, `oidc_client_id`, `oidc_require` (claim names only), `password_login` (bool) | Warn on `--oidc-allow-any-user`, and on password sign-in disabled with no SSO admin. |
+
+**Never logged, audited or used as a label:** client secret, authorization
+code, ID/access tokens, state, nonce, PKCE verifier, the `wn_oidc` cookie,
+claim values (other than the derived username, which is already a log
+field), and the subject.
+
+Tests assert the metric outcome for each refusal path, and that a captured
+log of the full flow contains none of the secrets above.
+
 ### Retention
 
 The existing session reaper also deletes expired `oidc_logins` rows (no
@@ -244,5 +284,6 @@ claim example, going OIDC-only).
   state, replayed callback, bad nonce, wrong audience, expired token,
   required-claim miss (string and array), disabled user, username collision,
   password login disabled, reset-password refusal, IdP down at startup,
-  startup refusal without a gate, enable after disable.
+  startup refusal without a gate, enable after disable, and the
+  observability assertions above.
 - Exact wording of messages and page layout within the existing templates.
