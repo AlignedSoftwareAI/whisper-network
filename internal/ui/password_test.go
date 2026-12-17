@@ -114,6 +114,7 @@ func TestPasswordBusy(t *testing.T) {
 	assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
 	assert.NotEmpty(t, resp.Header.Get("Retry-After"))
 	assert.Contains(t, body, "The server is busy")
+	assert.Contains(t, e.metricsText(), loginsMetric("password", "busy", 1))
 
 	resp, body = b.post("/ui/password", changeForm("alice-password", "alice-new-password"))
 	assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)

@@ -24,6 +24,7 @@ import (
 
 	"github.com/deweysasser/whisper-network/internal/api"
 	"github.com/deweysasser/whisper-network/internal/auth"
+	"github.com/deweysasser/whisper-network/internal/auth/oidc/oidctest"
 	"github.com/deweysasser/whisper-network/internal/blobs"
 	"github.com/deweysasser/whisper-network/internal/media"
 	"github.com/deweysasser/whisper-network/internal/obs"
@@ -141,6 +142,41 @@ func newEnvStore(t *testing.T, sc store.Config, opts ...func(*server.Config)) *e
 	})
 	e.admin = e.client(api.Grant{Role: api.RoleAdmin, Scope: "*"})
 	return e
+}
+
+// testClientSecret is the OIDC client secret in tests; it must never reach
+// logs or the audit log.
+const testClientSecret = "oidc-client-secret-for-tests"
+
+// withOIDC configures single sign-on against idp (as
+// internal/server/oidc_config_test.go does), allowing any user unless the
+// test sets OIDCRequire.
+func withOIDC(idp *oidctest.Fake) func(*server.Config) {
+	idp.SetClientCredentials("wn", testClientSecret)
+	return func(c *server.Config) {
+		c.PublicURL, c.OIDCIssuer, c.OIDCClientID, c.OIDCClientSecret = "https://wn.example", idp.URL(), "wn", testClientSecret
+		c.OIDCName = "Acme ID"
+		c.OIDCAllowAnyUser = true
+	}
+}
+
+// newOIDCEnv is newEnv with single sign-on against a fresh fake IdP; it
+// starts the server (which runs discovery) and waits for discovery to
+// succeed.
+func newOIDCEnv(t *testing.T, opts ...func(*server.Config)) (*env, *oidctest.Fake) {
+	t.Helper()
+	idp := oidctest.New(t)
+	e := newEnv(t, append([]func(*server.Config){withOIDC(idp)}, opts...)...)
+	e.start()
+	require.Eventually(t, e.srv.OIDC().Ready, 5*time.Second, 10*time.Millisecond)
+	return e, idp
+}
+
+// start starts the server's background loops (and OIDC discovery) for the
+// test's lifetime.
+func (e *env) start() {
+	e.t.Helper()
+	require.NoError(e.t, e.srv.Start(e.ctx))
 }
 
 // client creates an API client and returns its token.

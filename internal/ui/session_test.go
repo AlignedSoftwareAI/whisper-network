@@ -60,7 +60,8 @@ func TestLogin(t *testing.T) {
 		assert.NotContains(t, logs, "mallory")
 		denied := e.logs.events(t, obs.EventAuthDenied)
 		require.NotEmpty(t, denied)
-		assert.Equal(t, "bad credentials", denied[len(denied)-1][obs.FieldReason])
+		assert.Equal(t, "bad_credentials", denied[len(denied)-1][obs.FieldReason])
+		assert.Equal(t, "password", denied[len(denied)-1][obs.FieldMethod])
 		assert.Equal(t, "/ui/login", denied[len(denied)-1][obs.FieldRoute])
 	})
 
@@ -85,6 +86,10 @@ func TestLoginRateLimit(t *testing.T) {
 	assert.Equal(t, http.StatusTooManyRequests, resp.StatusCode, "even the right password waits")
 	assert.Contains(t, body, "Too many sign-in attempts")
 	assert.Equal(t, "60", resp.Header.Get("Retry-After"))
+	assert.Contains(t, e.metricsText(), loginsMetric("password", "rate_limited", 1))
+	for _, f := range e.loginFailures() {
+		assert.NotEqual(t, "rate_limited", f["reason"], "rate limiting is not audited")
+	}
 
 	e.clk.Advance(loginInterval)
 	resp, _ = b.submitLogin("alice", "alice-password", "")
@@ -204,6 +209,10 @@ func TestSafeNext(t *testing.T) {
 		"https://evil.example":    "/ui/",
 		"http:/ui/x":              "/ui/",
 		"/ui/%2e%2e/x":            "/ui/", // decodes to /ui/../x
+		"/ui/x/%2e%2e/oidc/start": "/ui/",
+		"/ui/x/%2e%2e/queues":     "/ui/", // a browser resolves encoded dot segments
+		"/ui/x/%2E./queues":       "/ui/",
+		"/ui/x/./queues":          "/ui/",
 		"/ui/../x":                "/ui/",
 		"/ui/\\x":                 "/ui/",
 		"/ui/x\r\nSet-Cookie: a":  "/ui/",

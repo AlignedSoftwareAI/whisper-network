@@ -112,10 +112,13 @@ func TestAuditCoverage(t *testing.T) {
 	secrets = append(secrets, "alice-own-password")
 
 	// Sign-in events (called from the UI seam).
-	step("auth.login", "user:alice", "user:alice", func() {
+	login := step("auth.login", "user:alice", "user:alice", func() {
 		require.NoError(t, ops.CreateSession(h.ctx, u, store.Session{ID: "sid-1", UserID: u.ID, CSRF: "csrf-1",
-			ExpiresAt: h.clk.Now().Add(time.Hour)}, "", "192.0.2.1"))
+			ExpiresAt: h.clk.Now().Add(time.Hour)}, "", "192.0.2.1", MethodPassword))
 	})
+	var loginDetail map[string]any
+	require.NoError(t, json.Unmarshal([]byte(login.Detail), &loginDetail))
+	assert.Equal(t, "password", loginDetail["method"], "auth.login records the sign-in method")
 	step("auth.logout", "user:alice", "user:alice", func() { require.NoError(t, ops.Logout(h.ctx, "sid-1")) })
 	step("auth.login_failed", "anonymous", "user:alice", func() {
 		require.NoError(t, ops.LoginFailed(h.ctx, "alice", "192.0.2.1", "bad_credentials"))
@@ -125,12 +128,18 @@ func TestAuditCoverage(t *testing.T) {
 	})
 	secrets = append(secrets, "hunter2-typed-as-name")
 	require.NoError(t, ops.CreateSession(h.ctx, u, store.Session{ID: "sid-2", UserID: u.ID, CSRF: "csrf-2",
-		ExpiresAt: h.clk.Now().Add(time.Minute)}, "", ""))
+		ExpiresAt: h.clk.Now().Add(time.Minute)}, "", "", MethodPassword))
 	h.clk.Advance(2 * time.Minute)
 	step("session.expire", store.SystemActor, "", func() {
 		n, err := ops.DeleteExpiredSessions(h.ctx)
 		require.NoError(t, err)
 		assert.EqualValues(t, 1, n)
+	})
+	step("user.disable", adminName, "user:alice", func() {
+		require.NoError(t, ops.DisableUser(h.ctx, Actor{Name: adminName, Grant: adminName}, "alice"))
+	})
+	step("user.enable", adminName, "user:alice", func() {
+		require.NoError(t, ops.EnableUser(h.ctx, Actor{Name: adminName, Grant: adminName}, "alice"))
 	})
 	step("user.disable", adminName, "user:alice", func() {
 		require.NoError(t, ops.DisableUser(h.ctx, Actor{Name: adminName, Grant: adminName}, "alice"))

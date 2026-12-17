@@ -297,7 +297,7 @@ func TestSessionAuth(t *testing.T) {
 	require.NoError(t, err)
 
 	rec := httptest.NewRecorder()
-	sess, err := h.srv.StartSession(rec, httptest.NewRequest("POST", "/ui/login", nil), user)
+	sess, err := h.srv.StartSession(rec, httptest.NewRequest("POST", "/ui/login", nil), user, LoginInfo{Method: MethodPassword})
 	require.NoError(t, err)
 	cookie := rec.Result().Cookies()[0]
 	assert.Equal(t, SessionCookieName, cookie.Name)
@@ -337,7 +337,7 @@ func TestSessionAuth(t *testing.T) {
 
 	// Logging in again rotates the session; logout clears it.
 	rec = httptest.NewRecorder()
-	_, err = h.srv.StartSession(rec, r, user)
+	_, err = h.srv.StartSession(rec, r, user, LoginInfo{Method: MethodPassword})
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusUnauthorized, withCookie("GET", "/queue/public", nil).StatusCode, "old session gone")
 	newCookie := rec.Result().Cookies()[0]

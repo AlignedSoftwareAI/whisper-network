@@ -22,8 +22,9 @@ const ThroughputRetention = 24 * time.Hour
 // reapOnce runs one reaper pass (DESIGN.md §8.3, §8.5): expire leases,
 // fail tasks no other eligible worker took within the retry wait limit,
 // finish jobs whose assembly was interrupted, purge media and jobs past
-// retention, and delete stale leases, throughput buckets, pending workers and sessions. Each
-// step logs its own failure and the pass continues; the next tick retries.
+// retention, and delete stale leases, throughput buckets, pending workers,
+// sessions and expired OIDC sign-in state. Each step logs its own failure
+// and the pass continues; the next tick retries.
 func (s *Server) reapOnce(ctx context.Context) {
 	now := s.now()
 	counts := map[string]int{}
@@ -134,6 +135,10 @@ func (s *Server) reapOnce(ctx context.Context) {
 	n64, err = s.ops.DeleteExpiredSessions(ctx)
 	fail("delete sessions", err)
 	counts["sessions_deleted"] = int(n64)
+	// Abandoned OIDC sign-in attempts hold no decisions: no audit entry.
+	n64, err = s.st.DeleteExpiredOIDCLogins(ctx, now)
+	fail("delete oidc logins", err)
+	counts["oidc_logins_deleted"] = int(n64)
 
 	ev := obs.Debug(&s.log, obs.EventReaperRun)
 	for k, v := range counts {

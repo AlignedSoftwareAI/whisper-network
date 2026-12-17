@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/deweysasser/whisper-network/internal/api"
 	"github.com/deweysasser/whisper-network/internal/auth"
+	"github.com/deweysasser/whisper-network/internal/auth/oidc"
 	"github.com/deweysasser/whisper-network/internal/blobs"
 	"github.com/deweysasser/whisper-network/internal/media"
 	"github.com/deweysasser/whisper-network/internal/models"
@@ -166,7 +168,32 @@ type Config struct {
 	// Defaults 6h and 4.
 	MaxLeaseAge    time.Duration
 	LeaseAgeFactor float64
+
+	// OIDCIssuer, when set, enables single sign-on for the UI with this
+	// OpenID Connect issuer; PublicURL and OIDCClientID are then required.
+	// The redirect URL is PublicURL + "/ui/oidc/callback".
+	OIDCIssuer string
+	// OIDCClientID and OIDCClientSecret are the client's credentials at the
+	// IdP. The secret is optional (public clients use PKCE alone) and is
+	// never logged.
+	OIDCClientID     string
+	OIDCClientSecret string
+	// OIDCName is the sign-in button's label. Default "SSO".
+	OIDCName string
+	// OIDCScopes are the scopes requested; nil means openid, email,
+	// profile ("openid" is always included).
+	OIDCScopes []string
+	// OIDCRequire are claims every sign-in must carry (all of them).
+	// OIDCAllowAnyUser must be set to start without any.
+	OIDCRequire      []auth.ClaimRequirement
+	OIDCAllowAnyUser bool
+	// DisablePasswordLogin refuses password sign-in in the UI (requires
+	// OIDCIssuer). API tokens and the offline admin command are unaffected.
+	DisablePasswordLogin bool
 }
+
+// oidcCallbackPath is the OIDC redirect path, under PublicURL.
+const oidcCallbackPath = "/ui/oidc/callback"
 
 // DefaultConfig returns the documented defaults (DESIGN.md §11.1).
 func DefaultConfig() Config {
@@ -285,6 +312,9 @@ func (c *Config) applyDefaults() {
 	if c.PasswordParams == (auth.PasswordParams{}) {
 		c.PasswordParams = d.PasswordParams
 	}
+	if c.OIDCName == "" {
+		c.OIDCName = "SSO"
+	}
 }
 
 // Validate reports configuration errors that defaults cannot repair.
@@ -301,7 +331,63 @@ func (c *Config) Validate() error {
 	if len(c.Models) == 0 {
 		return errors.New("the model allowlist is empty")
 	}
+	if c.DisablePasswordLogin && c.OIDCIssuer == "" {
+		return errors.New("--disable-password-login requires --oidc-issuer (there would be no way to sign in to the UI)")
+	}
+	if c.OIDCIssuer != "" {
+		if c.PublicURL == "" {
+			return errors.New("--oidc-issuer requires --public-url (the OIDC redirect URL is built from it)")
+		}
+		if c.OIDCClientID == "" {
+			return errors.New("--oidc-issuer requires --oidc-client-id")
+		}
+		if err := validIssuer(c.OIDCIssuer); err != nil {
+			return err
+		}
+		if len(c.OIDCRequire) == 0 && !c.OIDCAllowAnyUser {
+			return errors.New("--oidc-issuer requires --oidc-require (claims every sign-in must carry) " +
+				"or --oidc-allow-any-user (anyone the identity provider authenticates gets an account)")
+		}
+	}
 	return nil
+}
+
+// CheckConfig reports the configuration errors New would: it applies the
+// defaults to a copy of c and validates it. Commands call it while parsing
+// flags, before opening (and migrating) the database.
+func CheckConfig(c Config) error {
+	c.applyDefaults()
+	return c.Validate()
+}
+
+// validIssuer checks --oidc-issuer: an absolute https URL with a host, or
+// http on a loopback host (a local test IdP).
+func validIssuer(issuer string) error {
+	u, err := url.Parse(issuer)
+	if err != nil || u.Host == "" || u.Hostname() == "" || u.Opaque != "" || u.User != nil {
+		return fmt.Errorf("--oidc-issuer %q must be an absolute https:// URL", issuer)
+	}
+	switch u.Scheme {
+	case "https":
+		return nil
+	case "http":
+		if isLoopbackHost(u.Hostname()) {
+			return nil
+		}
+		return fmt.Errorf("--oidc-issuer %q must use https:// (http:// only on a loopback host)", issuer)
+	default:
+		return fmt.Errorf("--oidc-issuer %q must be an absolute https:// URL", issuer)
+	}
+}
+
+// isLoopbackHost reports whether host (no port) is localhost or a loopback
+// IP (127.0.0.0/8, ::1).
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // Deps are the server's collaborators.
@@ -386,6 +472,7 @@ type Server struct {
 	vad        *models.Model
 	ui         http.Handler
 	handler    http.Handler
+	oidc       *oidc.Provider // nil unless Config.OIDCIssuer is set; Start runs its discovery
 
 	// Admission control (limits.go).
 	passwords  *gate        // argon2id hashing, bounded by memory
@@ -408,8 +495,10 @@ type Server struct {
 	loops    sync.WaitGroup
 }
 
-// New builds a server. It does not start background loops or listeners;
-// use Serve (or Handler plus Start in tests).
+// New builds a server. It does not start background loops, listeners or
+// OIDC discovery; use Serve (or Handler plus Start in tests). With
+// Config.OIDCIssuer set it builds the (not yet ready) OIDC provider and
+// logs the sign-in configuration.
 func New(cfg Config, deps Deps) (*Server, error) {
 	cfg.applyDefaults()
 	if err := cfg.Validate(); err != nil {
@@ -487,25 +576,94 @@ func New(cfg Config, deps Deps) (*Server, error) {
 	s.bg, s.bgCancel = context.WithCancel(context.Background())
 	s.models = newModelCache(filepath.Join(cfg.DataDir, "models"), cfg.ModelUpstream, s.httpClient, s.log)
 	s.ops = &Ops{
-		Store:          s.st,
-		Log:            s.log,
-		PasswordParams: cfg.PasswordParams,
-		Notify:         s.disp.Notify,
-		JobFinished:    s.jobFinished,
-		PacingChanged:  s.FetchPacingChanged,
-		PasswordSlot:   s.PasswordSlot,
-		MaxUploadBytes: cfg.MaxUploadBytes,
+		Store:           s.st,
+		Log:             s.log,
+		PasswordParams:  cfg.PasswordParams,
+		Notify:          s.disp.Notify,
+		JobFinished:     s.jobFinished,
+		PacingChanged:   s.FetchPacingChanged,
+		PasswordSlot:    s.PasswordSlot,
+		MaxUploadBytes:  cfg.MaxUploadBytes,
+		UsersChanged:    s.refreshUsers,
+		OIDCUserCreated: s.metrics.OIDCUserCreated,
+		OIDCRequire:     cfg.OIDCRequire,
+		Now:             s.now,
 	}
+	s.refreshUsers(s.bg)
+	s.setupOIDC()
 	if deps.UI != nil {
 		s.ui = deps.UI(s)
 	}
 	llms, err := renderLLMs(s.cfg)
 	if err != nil {
+		s.Close()
 		return nil, err
 	}
 	s.llms = llms
 	s.handler = s.accessLog(s.recoverer(s.secureHeaders(s.deadlines(s.routes()))))
 	return s, nil
+}
+
+// setupOIDC logs the sign-in configuration and its warnings and, when
+// OIDCIssuer is set, builds the provider (Start runs its discovery). Never
+// logged: the client secret and claim values.
+func (s *Server) setupOIDC() {
+	cfg := &s.cfg
+	if cfg.OIDCIssuer == "" {
+		return
+	}
+	names := make([]string, len(cfg.OIDCRequire))
+	for i, r := range cfg.OIDCRequire {
+		names[i] = r.Name
+	}
+	// The UI's sign-in methods are logged as a list: a field named
+	// "password_login" would break the never-log rule on "password" keys
+	// (obs.IsForbiddenField).
+	methods := []string{string(MethodOIDC)}
+	if !cfg.DisablePasswordLogin {
+		methods = append([]string{string(MethodPassword)}, methods...)
+	}
+	obs.Info(&s.log, obs.EventServerAuthConfig).Str(obs.FieldOIDCIssuer, cfg.OIDCIssuer).
+		Str(obs.FieldOIDCClientID, cfg.OIDCClientID).Strs(obs.FieldOIDCRequire, names).
+		Bool(obs.FieldOIDCAllowAnyUser, cfg.OIDCAllowAnyUser).Strs(obs.FieldUILoginMethods, methods).
+		Msg("OIDC single sign-on enabled")
+	if pu, err := url.Parse(cfg.PublicURL); err == nil && pu.Scheme == "http" && !isLoopbackHost(pu.Hostname()) {
+		obs.Warn(&s.log, obs.EventServerAuthConfig).Str(obs.FieldSetting, "--public-url").
+			Msg("--public-url is plain http: the authorization code and the session cookie cross the network " +
+				"in cleartext unless a TLS proxy fronts this server")
+	}
+	if cfg.OIDCAllowAnyUser {
+		obs.Warn(&s.log, obs.EventServerAuthConfig).Str(obs.FieldSetting, "--oidc-allow-any-user").
+			Msg("--oidc-allow-any-user: anyone the identity provider authenticates gets an account")
+	}
+	if cfg.DisablePasswordLogin {
+		ok, err := s.st.HasSSOAdmin(s.bg, cfg.OIDCIssuer)
+		switch {
+		case err != nil:
+			obs.Error(&s.log, obs.EventServerAuthConfig).Err(err).Msg("checking for an SSO-linked admin")
+		case !ok:
+			obs.Warn(&s.log, obs.EventServerAuthConfig).Str(obs.FieldSetting, "--disable-password-login").
+				Msg("--disable-password-login is set and no user signing in with this issuer holds admin; " +
+					"grant one with the admin command after their first sign-in")
+		}
+	}
+	s.oidc = oidc.New(oidc.Config{
+		Issuer: cfg.OIDCIssuer, ClientID: cfg.OIDCClientID, ClientSecret: cfg.OIDCClientSecret,
+		RedirectURL: cfg.PublicURL + oidcCallbackPath, Scopes: cfg.OIDCScopes, HTTPClient: s.httpClient,
+	}, s.log, s.metrics)
+}
+
+// refreshUsers sets whisper_users from the store. It runs at New and after
+// changes that create, disable or enable users (Ops.UsersChanged).
+func (s *Server) refreshUsers(ctx context.Context) {
+	counts, err := s.st.CountUsers(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.log.Warn().Err(err).Msg("counting users for whisper_users")
+		}
+		return
+	}
+	s.metrics.SetUsers(counts)
 }
 
 // Handler returns the root HTTP handler (API, health and UI).
@@ -539,7 +697,8 @@ func (s *Server) maxSamples() int64 {
 // Start prepares the data for serving and starts the background loops,
 // which stop when ctx is cancelled: live leases are extended by one TTL
 // (restart grace, DESIGN.md §8.3) *before* the reaper can expire them, and
-// orphaned partial files are swept.
+// orphaned partial files are swept. With OIDC configured it also starts the
+// provider's discovery, which retries until it succeeds or the loops stop.
 func (s *Server) Start(ctx context.Context) error {
 	n, err := s.st.ExtendLiveLeases(ctx, s.leaseTTL())
 	if err != nil {
@@ -559,6 +718,9 @@ func (s *Server) Start(ctx context.Context) error {
 	running.Go(func() { s.loop(ctx, s.cfg.ReapInterval, s.reapOnce) })
 	running.Go(func() { s.loop(ctx, s.cfg.StatsInterval, s.refreshStats) })
 	running.Go(func() { s.loop(ctx, s.cfg.SweepInterval, s.sweep) })
+	if s.oidc != nil {
+		running.Go(func() { s.oidc.Discover(ctx) })
+	}
 	s.loops.Go(func() {
 		running.Wait()
 		stop()

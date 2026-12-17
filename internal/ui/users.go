@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/deweysasser/whisper-network/internal/api"
 	"github.com/deweysasser/whisper-network/internal/auth"
@@ -20,10 +21,17 @@ type usersView struct {
 	Created   *api.User
 }
 
-// userRow is one user with revocable grants.
+// userRow is one user with revocable grants. SSO users also show what
+// the IdP last said about them (for administrators to tell accounts
+// apart): the issuer, the verified email, the display name (the IdP's,
+// labelled so) and the last SSO sign-in. Granting to an SSO user asks for
+// confirmation naming the issuer and verified email.
 type userRow struct {
 	api.User
-	Grants []grantRow
+	Grants              []grantRow
+	SSO                 bool
+	Issuer, Email, Name string
+	LastSSO             *time.Time
 }
 
 // handleUsers lists users (admin, as GET /admin/users).
@@ -48,6 +56,10 @@ func (u *UI) usersView(ctx context.Context, rc *reqCtx) (*usersView, error) {
 	if err != nil {
 		return nil, err
 	}
+	ids, err := u.srv.Store().IdentitiesByUser(ctx)
+	if err != nil {
+		return nil, err
+	}
 	v := &usersView{CSRF: rc.CSRF, Self: rc.User.Username, Grants: newGrantMatrix(rc.P.Principal, auth.KindUser, qs, auth.CanGrantTo),
 		UserRoles: userRoleNames()}
 	for i := range us {
@@ -56,6 +68,9 @@ func (u *UI) usersView(ctx context.Context, rc *reqCtx) (*usersView, error) {
 			return nil, err
 		}
 		row := userRow{User: *au}
+		if id, ok := ids[us[i].ID]; ok {
+			row.SSO, row.Issuer, row.Email, row.Name, row.LastSSO = true, id.Issuer, id.Email, id.Name, id.LastLoginAt
+		}
 		for _, g := range au.Grants {
 			row.Grants = append(row.Grants, grantRow{Principal: "user:" + au.Username, Role: g.Role, Scope: g.Scope,
 				CanRevoke: auth.CanGrantTo(rc.P.Principal, []api.Grant{g}) == nil})
@@ -112,6 +127,19 @@ func (u *UI) handleDisableUser(w http.ResponseWriter, r *http.Request, rc *reqCt
 		return badRequest("You cannot disable your own account.")
 	}
 	if err := u.srv.Ops().DisableUser(r.Context(), rc.P.Actor(), name); err != nil {
+		return err
+	}
+	u.redirect(w, r, "/ui/users")
+	return nil
+}
+
+// handleEnableUser re-enables a disabled user, password or single sign-on
+// (admin, as handleDisableUser). Audited as user.enable.
+func (u *UI) handleEnableUser(w http.ResponseWriter, r *http.Request, rc *reqCtx) error {
+	if !rc.can(auth.ActCreateUser, auth.Resource{}) {
+		return u.deny(r, rc, "admin required")
+	}
+	if err := u.srv.Ops().EnableUser(r.Context(), rc.P.Actor(), r.PathValue("name")); err != nil {
 		return err
 	}
 	u.redirect(w, r, "/ui/users")

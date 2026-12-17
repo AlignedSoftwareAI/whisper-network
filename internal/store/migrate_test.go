@@ -50,7 +50,7 @@ func TestMigrationReadAll(t *testing.T) {
 	// workers.pause_reason, 0008 leases.stage, 0009 the retry columns and
 	// state-order index, 0010 tasks.pending_since and 0011 the throughput
 	// table, so those are dropped first.
-	_, err := f.s.w.ExecContext(f.ctx, undo0012+`
+	_, err := f.s.w.ExecContext(f.ctx, undo0013+`
 		ALTER TABLE leases DROP COLUMN heartbeat_at;
 		ALTER TABLE leases DROP COLUMN stage;
 		DROP TABLE worker_failure_streak;
@@ -356,6 +356,12 @@ const undo0012 = `
 	ALTER TABLE jobs DROP COLUMN fetch_url;
 	ALTER TABLE jobs DROP COLUMN fetch_site;
 `
+
+// undo0013 reverses migration 0013 (OIDC tables) and then 0012.
+const undo0013 = `
+	DROP TABLE oidc_logins;
+	DROP TABLE user_identities;
+` + undo0012
 
 // TestRestoreForeignKeys: enforcement comes back on, and a connection on
 // which it cannot is reported (and discarded) rather than reused silently.

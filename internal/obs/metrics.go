@@ -26,6 +26,26 @@ var (
 	claimBuckets = []float64{.005, .025, .1, .5, 1, 2.5, 5, 10, 20, 30, 60, 120, 300}
 	// dbBuckets covers SQLite transactions from microseconds to lock stalls.
 	dbBuckets = []float64{.0001, .0005, .001, .005, .01, .025, .05, .1, .25, .5, 1, 5}
+	// idpBuckets covers calls to an OIDC identity provider, up to the 10 s
+	// client timeout.
+	idpBuckets = []float64{.05, .1, .25, .5, 1, 2.5, 5, 10}
+)
+
+// UI sign-in outcomes: the outcome label of whisper_ui_logins_total and the
+// reason field of a refused sign-in's auth.denied log.
+const (
+	LoginOK               = "ok"
+	LoginBadCredentials   = "bad_credentials"
+	LoginDisabled         = "disabled"
+	LoginRateLimited      = "rate_limited"
+	LoginBusy             = "busy"
+	LoginPasswordDisabled = "password_login_disabled"
+	LoginOIDCUnavailable  = "oidc_unavailable"
+	LoginOIDCIdPError     = "oidc_idp_error"
+	LoginOIDCState        = "oidc_state"
+	LoginOIDCExchange     = "oidc_exchange"
+	LoginOIDCToken        = "oidc_token"
+	LoginOIDCClaim        = "oidc_claim"
 )
 
 // Metrics is the typed face of the metric catalog (DESIGN.md §10.2). Create it
@@ -44,6 +64,11 @@ type Metrics struct {
 	// invalidPolicies is whisper_fetch_invalid_policies; nil until
 	// SetFetchInvalidPolicies.
 	invalidPolicies atomic.Pointer[int]
+	// oidcReady is whisper_oidc_provider_ready; nil until SetOIDCReady
+	// (OIDC not configured).
+	oidcReady atomic.Pointer[bool]
+	// users is whisper_users by [method, state]; nil until SetUsers.
+	users atomic.Pointer[map[[2]string]int]
 }
 
 // NewMetrics registers the catalog's snapshot gauges on set and returns the
@@ -164,3 +189,47 @@ func (m *Metrics) FetchBytes(site string, n int64) {
 // stored fetch policies that do not parse or validate (each blocks what it
 // governs).
 func (m *Metrics) SetFetchInvalidPolicies(n int) { m.invalidPolicies.Store(&n) }
+
+// UILogin counts a UI sign-in attempt by method ("password", "oidc") and
+// outcome (one of the Login* constants).
+func (m *Metrics) UILogin(method, outcome string) {
+	m.counter("whisper_ui_logins_total", "method", method, "outcome", outcome).Inc()
+}
+
+// OIDCUserCreated counts an account created by a first OIDC sign-in.
+func (m *Metrics) OIDCUserCreated() {
+	m.counter("whisper_oidc_users_created_total").Inc()
+}
+
+// OIDCIdP records the latency of one IdP call; op is "discovery",
+// "exchange" or "userinfo".
+func (m *Metrics) OIDCIdP(op string, d time.Duration) {
+	m.hist("whisper_oidc_idp_seconds", idpBuckets, "op", op).Update(d.Seconds())
+}
+
+// OIDCIdPError counts a failed IdP call by op and kind ("network",
+// "http_status", "invalid_response").
+func (m *Metrics) OIDCIdPError(op, kind string) {
+	m.counter("whisper_oidc_idp_errors_total", "op", op, "kind", kind).Inc()
+}
+
+// SetOIDCReady sets whisper_oidc_provider_ready. The gauge is written only
+// after the first call, so it is absent when OIDC is not configured.
+func (m *Metrics) SetOIDCReady(ready bool) { m.oidcReady.Store(&ready) }
+
+// userSeries is the fixed label set of whisper_users, in output order.
+var userSeries = [][2]string{
+	{"password", "active"}, {"password", "disabled"},
+	{"oidc", "active"}, {"oidc", "disabled"},
+}
+
+// SetUsers sets whisper_users from counts keyed by [method, state]. All
+// four method/state series are written; missing keys read 0, and keys
+// outside that set are ignored.
+func (m *Metrics) SetUsers(counts map[[2]string]int) {
+	c := make(map[[2]string]int, len(userSeries))
+	for _, k := range userSeries {
+		c[k] = counts[k]
+	}
+	m.users.Store(&c)
+}

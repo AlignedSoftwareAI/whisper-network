@@ -13,16 +13,21 @@
 <section class="card">
   <div class="scroll">
   <table class="data">
-    <thead><tr>{{template "th" (col "users.user")}}{{template "th" (col "users.status")}}{{template "th" (col "users.roles")}}{{template "th" (col "users.created")}}{{template "th" (col "users.actions")}}</tr></thead>
+    <thead><tr>{{template "th" (col "users.user")}}{{template "th" (col "users.signin")}}{{template "th" (col "users.status")}}{{template "th" (col "users.roles")}}{{template "th" (col "users.created")}}{{template "th" (col "users.actions")}}</tr></thead>
     <tbody>
     {{range .Data.Users}}
     <tr>
       <td>{{.Username}}</td>
+      <td>{{if .SSO}}SSO
+        <div>{{with .Email}}<strong>{{.}}</strong>{{else}}<span class="muted">(no verified email)</span>{{end}}</div>
+        {{with .Name}}<div class="muted">{{.}} (name from IdP)</div>{{end}}
+        <div class="muted">last sign-in {{whenp .LastSSO}}</div>
+      {{else}}password{{end}}</td>
       <td>{{if .Disabled}}<span class="badge state-rejected">disabled</span>{{else if .MustChangePassword}}<span class="badge state-pending">must change password</span>{{else}}active{{end}}</td>
       <td>
         {{range .Grants}}<div class="chip">{{.Role}} {{.Scope}}{{if .CanRevoke}}{{template "revoke" (dict "G" . "CSRF" $.CSRF "Back" "/ui/users")}}{{end}}</div>{{else}}<span class="muted">none</span>{{end}}
         {{if not .Disabled}}
-        <form method="post" action="/ui/grants" class="row compact">
+        <form method="post" action="/ui/grants" class="row compact"{{if .SSO}} hx-post="/ui/grants" hx-confirm="Grant this role to {{.Username}}? They sign in with SSO ({{.Issuer}}) {{with .Email}}as {{.}}{{else}}with no verified email{{end}}."{{end}}>
           {{template "csrf" $.CSRF}}
           <input type="hidden" name="principal" value="user:{{.Username}}">
           <input type="hidden" name="back" value="/ui/users">
@@ -37,6 +42,10 @@
         <form method="post" action="/ui/users/{{.Username}}/disable" class="inline" hx-post="/ui/users/{{.Username}}/disable" hx-confirm="Disable {{.Username}}? Their sessions end immediately.">
           {{template "csrf" $.CSRF}}
           <button type="submit" class="danger">Disable</button>
+        </form>{{end}}{{if .Disabled}}
+        <form method="post" action="/ui/users/{{.Username}}/enable" class="inline" hx-post="/ui/users/{{.Username}}/enable" hx-confirm="Enable {{.Username}}?">
+          {{template "csrf" $.CSRF}}
+          <button type="submit">Enable</button>
         </form>{{end}}</td>
     </tr>
     {{end}}

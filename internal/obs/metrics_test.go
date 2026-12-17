@@ -343,3 +343,52 @@ func TestFetchMetrics(t *testing.T) {
 		assert.Contains(t, out, want)
 	}
 }
+
+func TestLoginMetrics(t *testing.T) {
+	m := newTestMetrics()
+	assert.NotContains(t, scrape(t, m), "whisper_oidc_provider_ready",
+		"ready gauge is written only once OIDC is configured")
+	assert.NotContains(t, scrape(t, m), "whisper_users{")
+
+	m.UILogin("oidc", LoginOIDCToken)
+	m.UILogin("password", LoginOK)
+	m.OIDCUserCreated()
+	m.OIDCIdP("exchange", 120*time.Millisecond)
+	m.OIDCIdPError("discovery", "network")
+	m.SetOIDCReady(true)
+	m.SetUsers(map[[2]string]int{{"password", "active"}: 2, {"oidc", "disabled"}: 1})
+
+	out := scrape(t, m)
+	for _, want := range []string{
+		`whisper_ui_logins_total{method="oidc",outcome="oidc_token"} 1`,
+		`whisper_ui_logins_total{method="password",outcome="ok"} 1`,
+		`whisper_oidc_users_created_total 1`,
+		`whisper_oidc_idp_seconds_count{op="exchange"} 1`,
+		`whisper_oidc_idp_seconds_bucket{op="exchange",le="0.05"} 0`,
+		`whisper_oidc_idp_seconds_bucket{op="exchange",le="0.25"} 1`,
+		`whisper_oidc_idp_seconds_bucket{op="exchange",le="10"} 1`,
+		`whisper_oidc_idp_errors_total{op="discovery",kind="network"} 1`,
+		"whisper_oidc_provider_ready 1\n",
+		`whisper_users{method="password",state="active"} 2`,
+		`whisper_users{method="password",state="disabled"} 0`,
+		`whisper_users{method="oidc",state="active"} 0`,
+		`whisper_users{method="oidc",state="disabled"} 1`,
+	} {
+		assert.Contains(t, out, want)
+	}
+
+	m.SetOIDCReady(false)
+	assert.Contains(t, scrape(t, m), "whisper_oidc_provider_ready 0\n")
+
+	// Outcome values are the spec's bounded set.
+	assert.Equal(t, []string{"ok", "bad_credentials", "disabled", "rate_limited", "busy",
+		"password_login_disabled", "oidc_unavailable", "oidc_idp_error", "oidc_state",
+		"oidc_exchange", "oidc_token", "oidc_claim"},
+		[]string{LoginOK, LoginBadCredentials, LoginDisabled, LoginRateLimited, LoginBusy,
+			LoginPasswordDisabled, LoginOIDCUnavailable, LoginOIDCIdPError, LoginOIDCState,
+			LoginOIDCExchange, LoginOIDCToken, LoginOIDCClaim})
+	assert.Equal(t, Event("auth.login"), EventAuthLogin)
+	assert.Equal(t, Event("oidc.provider"), EventOIDCProvider)
+	assert.Equal(t, Event("oidc.idp_error"), EventOIDCIdPError)
+	assert.Equal(t, []string{"new_user", "issuer", "op"}, []string{FieldNewUser, FieldIssuer, FieldOp})
+}

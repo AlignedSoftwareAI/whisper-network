@@ -76,6 +76,15 @@ type ServerCmd struct {
 	MinTransferRate   string        `default:"64KiB" env:"WHISPER_MIN_TRANSFER_RATE" help:"Slowest accepted upload or download rate, per second; sizes transfer deadlines"`
 	PasswordMemory    string        `name:"password-memory-budget" default:"512MiB" env:"WHISPER_PASSWORD_MEMORY_BUDGET" help:"Memory for concurrent password hashing (bounds parallel logins)"`
 	AdminPassword     string        `env:"WHISPER_ADMIN_PASSWORD" help:"Initial admin password (first start only; random if unset)"`
+
+	OIDCIssuer           string   `name:"oidc-issuer" env:"WHISPER_OIDC_ISSUER" help:"OpenID Connect issuer URL; setting it enables single sign-on for the UI (needs --public-url; the IdP redirect URL is <public-url>/ui/oidc/callback)"`
+	OIDCClientID         string   `name:"oidc-client-id" env:"WHISPER_OIDC_CLIENT_ID" help:"OIDC client ID (required with --oidc-issuer)"`
+	OIDCClientSecret     string   `name:"oidc-client-secret" env:"WHISPER_OIDC_CLIENT_SECRET" help:"OIDC client secret (optional: public clients use PKCE alone); never logged"`
+	OIDCName             string   `name:"oidc-name" default:"SSO" env:"WHISPER_OIDC_NAME" help:"Label of the sign-in button: Sign in with <name>"`
+	OIDCScopes           []string `name:"oidc-scopes" default:"openid,email,profile" env:"WHISPER_OIDC_SCOPES" help:"Scopes to request (openid is always added)"`
+	OIDCRequire          []string `name:"oidc-require" env:"WHISPER_OIDC_REQUIRE" help:"claim=value every sign-in must carry, repeatable, all must hold: a string claim must equal the value, an array claim contain it, a boolean match true/false (e.g. groups=whisper-users)"`
+	OIDCAllowAnyUser     bool     `name:"oidc-allow-any-user" env:"WHISPER_OIDC_ALLOW_ANY_USER" help:"Run without --oidc-require: anyone the identity provider authenticates gets an account (with no grants)"`
+	DisablePasswordLogin bool     `name:"disable-password-login" env:"WHISPER_DISABLE_PASSWORD_LOGIN" help:"Refuse password sign-in in the UI (needs --oidc-issuer); API tokens and the offline admin command are unaffected"`
 }
 
 // Validate checks flag combinations kong cannot.
@@ -104,8 +113,30 @@ func (c *ServerCmd) Validate() error {
 	if c.PublicURL != "" && !strings.HasPrefix(c.PublicURL, "http://") && !strings.HasPrefix(c.PublicURL, "https://") {
 		return errors.New("--public-url must start with http:// or https://")
 	}
-	_, _, err := c.storeTuning()
-	return err
+	if _, _, err := c.storeTuning(); err != nil {
+		return err
+	}
+	// Everything server.New would refuse, refused now: before the data
+	// directory is prepared, the database migrated or the admin
+	// bootstrapped.
+	cfg, err := c.serverConfig()
+	if err != nil {
+		return err
+	}
+	return server.CheckConfig(cfg)
+}
+
+// oidcRequire parses --oidc-require.
+func (c *ServerCmd) oidcRequire() ([]auth.ClaimRequirement, error) {
+	out := make([]auth.ClaimRequirement, 0, len(c.OIDCRequire))
+	for _, s := range c.OIDCRequire {
+		r, err := auth.ParseClaimRequirement(s)
+		if err != nil {
+			return nil, fmt.Errorf("--oidc-require: %w", err)
+		}
+		out = append(out, r)
+	}
+	return out, nil
 }
 
 func (c *ServerCmd) storeTuning() (sched.ClassWeights, map[string]float64, error) {
@@ -213,6 +244,18 @@ func (c *ServerCmd) serverConfig() (server.Config, error) {
 	// Browsers drop Secure cookies over plain HTTP (except on localhost),
 	// so mark them Secure whenever the UI is reached over HTTPS.
 	cfg.CookieSecure = c.TLSCert != "" || strings.HasPrefix(c.PublicURL, "https://")
+	require, err := c.oidcRequire()
+	if err != nil {
+		return server.Config{}, err
+	}
+	cfg.OIDCIssuer = c.OIDCIssuer
+	cfg.OIDCClientID = c.OIDCClientID
+	cfg.OIDCClientSecret = c.OIDCClientSecret
+	cfg.OIDCName = c.OIDCName
+	cfg.OIDCScopes = c.OIDCScopes // normalized by internal/auth/oidc
+	cfg.OIDCRequire = require
+	cfg.OIDCAllowAnyUser = c.OIDCAllowAnyUser
+	cfg.DisablePasswordLogin = c.DisablePasswordLogin
 	return cfg, nil
 }
 

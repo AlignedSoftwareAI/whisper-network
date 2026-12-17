@@ -62,6 +62,8 @@ func asProblem(err error) *problem {
 		return conflict(err.Error())
 	case errors.Is(err, store.ErrInvalid):
 		return badRequest(err.Error())
+	case errors.Is(err, ErrPasswordLoginDisabled):
+		return forbidden(err.Error())
 	}
 	var mbe *http.MaxBytesError
 	if errors.As(err, &mbe) {

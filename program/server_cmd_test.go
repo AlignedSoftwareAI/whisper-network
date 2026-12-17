@@ -16,6 +16,7 @@ import (
 	"github.com/zenizh/go-capturer"
 
 	"github.com/deweysasser/whisper-network/internal/api"
+	"github.com/deweysasser/whisper-network/internal/auth"
 	"github.com/deweysasser/whisper-network/internal/sched"
 	"github.com/deweysasser/whisper-network/internal/server"
 	"github.com/deweysasser/whisper-network/internal/store"
@@ -127,10 +128,8 @@ func TestServerCmdValidation(t *testing.T) {
 		{"--failed-retention-max-disk", "120%"},
 		{"--failed-retention-max-disk", "lots"},
 	} {
-		opts, err := parse(t, append([]string{"server"}, args...)...)
-		require.NoError(t, err)
-		_, err = opts.Server.serverConfig()
-		assert.Error(t, err, args)
+		_, err := parse(t, append([]string{"server"}, args...)...)
+		assert.Error(t, err, args, "refused while parsing flags")
 	}
 }
 
@@ -318,4 +317,93 @@ func TestAdminCommands(t *testing.T) {
 	require.NoError(t, err, "grant syntax is checked when the command runs")
 	opts, _ := parse(t, "admin", "create-client", "--name", "x", "--grant", "submit", "--data", data)
 	assert.Error(t, opts.Admin.CreateClient.Run(ctx, zerolog.Nop()))
+}
+
+func TestServerCmdOIDCDefaults(t *testing.T) {
+	opts, err := parse(t, "server")
+	require.NoError(t, err)
+	cfg, err := opts.Server.serverConfig()
+	require.NoError(t, err)
+	assert.Empty(t, cfg.OIDCIssuer, "OIDC is off by default")
+	assert.Equal(t, "SSO", cfg.OIDCName)
+	assert.Equal(t, []string{"openid", "email", "profile"}, cfg.OIDCScopes)
+	assert.Empty(t, cfg.OIDCRequire)
+	assert.False(t, cfg.OIDCAllowAnyUser)
+	assert.False(t, cfg.DisablePasswordLogin)
+}
+
+func TestServerCmdOIDCFlags(t *testing.T) {
+	opts, err := parse(t, "server", "--public-url", "https://wn.example",
+		"--oidc-issuer", "https://idp.example", "--oidc-client-id", "wn", "--oidc-client-secret", "s3cret",
+		"--oidc-name", "Example", "--oidc-scopes", "email,groups",
+		"--oidc-require", "groups=whisper-users", "--oidc-require", "email_verified=true",
+		"--oidc-allow-any-user", "--disable-password-login")
+	require.NoError(t, err)
+	cfg, err := opts.Server.serverConfig()
+	require.NoError(t, err)
+	assert.Equal(t, "https://idp.example", cfg.OIDCIssuer)
+	assert.Equal(t, "wn", cfg.OIDCClientID)
+	assert.Equal(t, "s3cret", cfg.OIDCClientSecret)
+	assert.Equal(t, "Example", cfg.OIDCName)
+	assert.Equal(t, []string{"email", "groups"}, cfg.OIDCScopes, "passed as given; auth/oidc adds openid")
+	assert.Equal(t, []auth.ClaimRequirement{{Name: "groups", Value: "whisper-users"},
+		{Name: "email_verified", Value: "true"}}, cfg.OIDCRequire)
+	assert.True(t, cfg.OIDCAllowAnyUser)
+	assert.True(t, cfg.DisablePasswordLogin)
+	require.NoError(t, cfg.Validate())
+}
+
+func TestServerCmdOIDCEnv(t *testing.T) {
+	t.Setenv("WHISPER_PUBLIC_URL", "https://wn.example")
+	t.Setenv("WHISPER_OIDC_ISSUER", "https://idp.example")
+	t.Setenv("WHISPER_OIDC_CLIENT_ID", "wn")
+	t.Setenv("WHISPER_OIDC_CLIENT_SECRET", "s3cret")
+	t.Setenv("WHISPER_OIDC_NAME", "Example")
+	t.Setenv("WHISPER_OIDC_SCOPES", "openid,groups")
+	t.Setenv("WHISPER_OIDC_REQUIRE", "groups=whisper-users,hd=example.com")
+	t.Setenv("WHISPER_OIDC_ALLOW_ANY_USER", "true")
+	t.Setenv("WHISPER_DISABLE_PASSWORD_LOGIN", "true")
+	opts, err := parse(t, "server")
+	require.NoError(t, err)
+	cfg, err := opts.Server.serverConfig()
+	require.NoError(t, err)
+	assert.Equal(t, "https://idp.example", cfg.OIDCIssuer)
+	assert.Equal(t, "wn", cfg.OIDCClientID)
+	assert.Equal(t, "s3cret", cfg.OIDCClientSecret)
+	assert.Equal(t, "Example", cfg.OIDCName)
+	assert.Equal(t, []string{"openid", "groups"}, cfg.OIDCScopes)
+	assert.Equal(t, []auth.ClaimRequirement{{Name: "groups", Value: "whisper-users"},
+		{Name: "hd", Value: "example.com"}}, cfg.OIDCRequire)
+	assert.True(t, cfg.OIDCAllowAnyUser)
+	assert.True(t, cfg.DisablePasswordLogin)
+}
+
+func TestServerCmdOIDCRequireInvalid(t *testing.T) {
+	for _, v := range []string{"x", "=v", "groups="} {
+		_, err := parse(t, "server", "--oidc-require", v)
+		require.Error(t, err, v)
+		assert.Contains(t, err.Error(), "--oidc-require", v)
+	}
+}
+
+// TestServerCmdOIDCCombinations: Config.Validate's refusals fail the
+// command at parse time, before any migration or bootstrap, naming the
+// flags.
+func TestServerCmdOIDCCombinations(t *testing.T) {
+	for name, tc := range map[string]struct {
+		args []string
+		want string
+	}{
+		"issuer without public url": {[]string{"--oidc-issuer", "https://idp.example", "--oidc-client-id", "wn",
+			"--oidc-allow-any-user"}, "--public-url"},
+		"issuer without gate": {[]string{"--public-url", "https://wn.example", "--oidc-issuer", "https://idp.example",
+			"--oidc-client-id", "wn"}, "--oidc-allow-any-user"},
+		"password off without issuer": {[]string{"--disable-password-login"}, "--oidc-issuer"},
+		"issuer over http": {[]string{"--public-url", "https://wn.example", "--oidc-issuer", "http://idp.example",
+			"--oidc-client-id", "wn", "--oidc-allow-any-user"}, "--oidc-issuer"},
+	} {
+		_, err := parse(t, append([]string{"server"}, tc.args...)...)
+		require.Error(t, err, name)
+		assert.Contains(t, err.Error(), tc.want, name)
+	}
 }
