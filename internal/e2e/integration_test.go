@@ -16,11 +16,11 @@ package e2e
 // snap) cannot see /tmp, so every bind mount lives under the repository's
 // .cache/ directory (gitignored):
 //
-//	.cache/models/ggml-tiny.en.bin, jfk.wav   inputs (provided)
+//	.cache/models/ggml-tiny.en.bin, jfk.wav   inputs (`make integration-inputs`)
 //	.cache/integration/<run>/                 binary, data dir, media; removed afterwards
 //
-// Run with `make integration` (which builds the image first if it is
-// missing) or: go test -tags integration -run TestIntegration -v ./internal/e2e/
+// Run with `make integration` (which fetches the inputs and builds the image if
+// they are missing) or: go test -tags integration -run TestIntegration -v ./internal/e2e/
 
 import (
 	"bytes"
@@ -103,7 +103,7 @@ func TestIntegrationRealEngines(t *testing.T) {
 	inputs := filepath.Join(root, ".cache", "models")
 	for _, f := range []string{"ggml-tiny.en.bin", "jfk.wav"} {
 		if _, err := os.Stat(filepath.Join(inputs, f)); err != nil {
-			t.Fatalf("missing %s in %s: %v", f, inputs, err)
+			t.Fatalf("missing %s in %s (run `make integration-inputs`): %v", f, inputs, err)
 		}
 	}
 

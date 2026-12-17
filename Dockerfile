@@ -9,7 +9,7 @@
 # Base images are pinned by digest for reproducible builds; dependabot's docker
 # ecosystem updates the tag and digest together.
 # GO_VERSION is informational; the golang base image tag below is what is used.
-ARG GO_VERSION=1.27.4
+ARG GO_VERSION=1.27.5
 # The whisper.cpp release, without the leading v. Its tagged source reports
 # itself as "<release>-dev", so the worker image states the release
 # explicitly (WHISPER_ENGINE_VERSION below) for transcript provenance.

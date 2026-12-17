@@ -107,9 +107,34 @@ tools:
 # Real-engine integration test (internal/e2e/integration_test.go): server and
 # worker containers from INTEGRATION_IMAGE running this tree's binary, real
 # whisper-cli and ffmpeg, tiny.en and jfk.wav from .cache/models/. Builds the
-# image first if it is missing.
+# image first if it is missing, and fetches the inputs (sha256-checked) if they
+# are missing. jfk.wav is pinned to the Dockerfile's WHISPER_COMMIT.
 INTEGRATION_IMAGE ?= whisper-network:dev
+IT_MODELS := .cache/models
+IT_WHISPER_COMMIT := $(shell sed -n "s/^ARG WHISPER_COMMIT=//p" Dockerfile)
+IT_TINY_URL := https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin
+IT_TINY_SHA := 921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f
+IT_JFK_URL := https://raw.githubusercontent.com/ggml-org/whisper.cpp/$(IT_WHISPER_COMMIT)/samples/jfk.wav
+IT_JFK_SHA := 59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e
+
+# fetch-verified URL SHA256 DEST: download to a temp file, check, then move.
+define fetch-verified
+	@mkdir -p $(dir $(3))
+	curl -fsSL --retry 3 -o $(3).part $(1)
+	echo "$(2)  $(3).part" | sha256sum -c -
+	mv $(3).part $(3)
+endef
+
+$(IT_MODELS)/ggml-tiny.en.bin:
+	$(call fetch-verified,$(IT_TINY_URL),$(IT_TINY_SHA),$@)
+
+$(IT_MODELS)/jfk.wav:
+	$(call fetch-verified,$(IT_JFK_URL),$(IT_JFK_SHA),$@)
+
+.PHONY: integration-inputs
+integration-inputs: $(IT_MODELS)/ggml-tiny.en.bin $(IT_MODELS)/jfk.wav
+
 .PHONY: integration
-integration:
+integration: integration-inputs
 	$(DOCKER) image inspect $(INTEGRATION_IMAGE) >/dev/null 2>&1 || $(MAKE) image IMAGE=$(INTEGRATION_IMAGE)
 	WN_IT_IMAGE=$(INTEGRATION_IMAGE) go test -tags integration -run TestIntegration -count=1 -v -timeout 15m ./internal/e2e/
