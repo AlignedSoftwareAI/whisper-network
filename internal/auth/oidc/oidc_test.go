@@ -118,7 +118,7 @@ func ready(t *testing.T, f *oidctest.Fake) *harness {
 type flowSecrets struct{ state, nonce, verifier, code, idToken, accessToken string }
 
 // login runs start → IdP → callback and returns the exchange result.
-func (h *harness) login(t *testing.T, mutate func(*flowSecrets)) (*Identity, error, flowSecrets) {
+func (h *harness) login(t *testing.T, mutate func(*flowSecrets)) (*Identity, flowSecrets, error) {
 	t.Helper()
 	s := flowSecrets{state: "state-" + randTest(), nonce: "nonce-" + randTest(), verifier: "verifier-" + randTest() + randTest()}
 	u, err := h.p.AuthURL(s.state, s.nonce, s.verifier)
@@ -131,7 +131,7 @@ func (h *harness) login(t *testing.T, mutate func(*flowSecrets)) (*Identity, err
 	}
 	id, err := h.p.Exchange(context.Background(), s.code, s.verifier, s.nonce)
 	s.idToken, s.accessToken = h.fake.LastTokens()
-	return id, err, s
+	return id, s, err
 }
 
 func randTest() string { return rand.Text() }
@@ -166,7 +166,7 @@ func TestExchangeHappyPath(t *testing.T) {
 		"name": "Dewey S", "preferred_username": "dewey",
 	})
 	h := ready(t, f)
-	id, err, s := h.login(t, nil)
+	id, s, err := h.login(t, nil)
 	require.NoError(t, err)
 	assert.Equal(t, f.URL(), id.Issuer)
 	assert.Equal(t, oidctest.DefaultSubject, id.Subject)
@@ -239,7 +239,7 @@ func TestExchangeRejects(t *testing.T) {
 			if tc.fake != nil {
 				tc.fake(f)
 			}
-			id, err, s := h.login(t, tc.flow)
+			id, s, err := h.login(t, tc.flow)
 			require.Error(t, err)
 			assert.Nil(t, id)
 			var oe *Error
@@ -272,7 +272,7 @@ func TestExchangeEmptySubject(t *testing.T) {
 	f := oidctest.New(t)
 	f.SetClaims(map[string]any{"sub": ""})
 	h := ready(t, f)
-	id, err, _ := h.login(t, nil)
+	id, _, err := h.login(t, nil)
 	assert.Nil(t, id)
 	var oe *Error
 	require.ErrorAs(t, err, &oe)
@@ -312,7 +312,7 @@ func TestExchangeUserinfoTooLarge(t *testing.T) {
 	f := oidctest.New(t)
 	f.SetUserinfo(map[string]any{"padding": strings.Repeat("p", maxBody)})
 	h := ready(t, f)
-	id, err, _ := h.login(t, nil)
+	id, _, err := h.login(t, nil)
 	assert.Nil(t, id)
 	var oe *Error
 	require.ErrorAs(t, err, &oe)
@@ -333,7 +333,7 @@ func TestExchangeEmailVerifiedString(t *testing.T) {
 		}
 		f.SetClaims(c)
 		h := ready(t, f)
-		id, err, _ := h.login(t, nil)
+		id, _, err := h.login(t, nil)
 		require.NoError(t, err)
 		assert.Equal(t, tc.want, id.EmailVerified, "email_verified=%v", tc.v)
 	}
@@ -347,7 +347,7 @@ func TestExchangeUserinfoFallback(t *testing.T) {
 		"email": "ui@example.com", "email_verified": "true",
 	})
 	h := ready(t, f)
-	id, err, _ := h.login(t, nil)
+	id, _, err := h.login(t, nil)
 	require.NoError(t, err)
 	assert.Equal(t, []any{"staff", "audio"}, id.Claims["groups"])
 	assert.Equal(t, "Token Name", id.Claims["name"], "token claim wins on conflict")
@@ -471,7 +471,7 @@ func TestErrorTextHoldsNoClaimValues(t *testing.T) {
 	f := oidctest.New(t)
 	f.SetAudience("audience-value-xyzzy")
 	h := ready(t, f)
-	_, err, _ := h.login(t, nil)
+	_, _, err := h.login(t, nil)
 	var oe *Error
 	require.ErrorAs(t, err, &oe)
 	assert.NotContains(t, err.Error(), "audience-value-xyzzy")
@@ -484,7 +484,7 @@ func TestErrorTextHoldsNoClaimValues(t *testing.T) {
 	f2 := oidctest.New(t)
 	f2.SetExpiry(-time.Minute)
 	h2 := ready(t, f2)
-	_, err, _ = h2.login(t, nil)
+	_, _, err = h2.login(t, nil)
 	assert.Equal(t, "oidc verify: token: id token expired", err.Error())
 	var exp *gooidc.TokenExpiredError
 	assert.ErrorAs(t, err, &exp)
@@ -492,13 +492,13 @@ func TestErrorTextHoldsNoClaimValues(t *testing.T) {
 	f3 := oidctest.New(t)
 	f3.SetNonceOverride("other-nonce")
 	h3 := ready(t, f3)
-	_, err, _ = h3.login(t, nil)
+	_, _, err = h3.login(t, nil)
 	assert.Equal(t, "oidc verify: token: nonce mismatch", err.Error())
 }
 
 func TestExchangeReplayedCode(t *testing.T) {
 	h := ready(t, oidctest.New(t))
-	_, err, first := h.login(t, nil)
+	_, first, err := h.login(t, nil)
 	require.NoError(t, err)
 	_, err = h.p.Exchange(context.Background(), first.code, first.verifier, first.nonce)
 	var oe *Error
@@ -514,7 +514,7 @@ func TestExchangeWithoutUserinfoEndpoint(t *testing.T) {
 	f.SetClaims(map[string]any{"email": "t@example.com", "email_verified": true, "preferred_username": "tok"})
 	f.SetUserinfo(map[string]any{"groups": []string{"x"}})
 	h := ready(t, f)
-	id, err, _ := h.login(t, nil)
+	id, _, err := h.login(t, nil)
 	require.NoError(t, err)
 	assert.Equal(t, "t@example.com", id.Email)
 	assert.True(t, id.EmailVerified)
@@ -527,7 +527,7 @@ func TestExchangeUserinfoSubjectMismatch(t *testing.T) {
 	f := oidctest.New(t)
 	f.SetUserinfoSubject("someone-else-entirely")
 	h := ready(t, f)
-	id, err, s := h.login(t, nil)
+	id, s, err := h.login(t, nil)
 	assert.Nil(t, id)
 	var oe *Error
 	require.ErrorAs(t, err, &oe)
@@ -544,7 +544,7 @@ func TestExchangeUserinfoHTTPFailure(t *testing.T) {
 	f := oidctest.New(t)
 	f.FailUserinfo(http.StatusInternalServerError)
 	h := ready(t, f)
-	id, err, s := h.login(t, nil)
+	id, s, err := h.login(t, nil)
 	assert.Nil(t, id)
 	var oe *Error
 	require.ErrorAs(t, err, &oe)
